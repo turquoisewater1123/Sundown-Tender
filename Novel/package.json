@@ -1,5 +1,6 @@
 {
   "dependencies": {
-    "mongodb": "^6.22.0"
+    "mongodb": "^6.22.0",
+    "mpg123-decoder": "1.0.3"
   }
 }

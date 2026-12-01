@@ -7,9 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { database, branches, messages, media as mediaRecords, atomic, closeMongo } from './mongo.mjs';
 import { imageJobs, enqueueImage, startImageWorker } from './image-jobs.mjs';
-import { sceneContext } from './scene-description.mjs';
+import { sceneContext, freshSceneState, witnessHistory, continuityState } from './scene-description.mjs';
 import { createRemoval } from './removal.mjs';
-import { upstream } from './text-upstream.mjs';
+import { upstream, serviceKey, firstTextTimeoutMs } from './text-upstream.mjs';
+import { dialogueAudio, voiceCatalogue, validateChoice, saveDefaultVoice, previewVoice } from './dialogue-speech.mjs';
+import { sampleFile } from './public/mandarin-index.mjs';
+import { markedProse, speakerProse, speakerRule } from './speaker-segments.mjs';
 import { read as readCard } from '../SillyTavern/src/character-card-parser.js';
 import { chineseStateSubset, parseSceneStatus, parseStateBlock, stripSceneStatusForDisplay } from '../assets/scene-status/status.mjs';
 
@@ -34,6 +37,7 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const readJson = async path => JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
 const artNotes=await readJson(join(root,'gallery-art-notes.json'));
 const reviewedScenes=await readJson(join(root,'gallery-scenes.json'));
+const catalogCovers=await readJson(join(root,'catalog-covers.json'));
 const list = path => readdir(path, { withFileTypes: true }).catch(error => {
     if (error.code === 'ENOENT') return [];
     throw error;
@@ -45,7 +49,13 @@ function fail(status, message) {
 
 await mkdir(join(data, 'media'), { recursive: true });
 export const closeNovelData = closeMongo;
-const busy = new Set();
+const busy = new Map();
+const failedTurns = new Map();
+function rememberTurnFailure(key,reason) {
+    if (failedTurns.has(key)) return;
+    failedTurns.set(key,reason);
+    setTimeout(()=>failedTurns.delete(key),30*60_000).unref();
+}
 let lastGeneration = null;
 
 const publicFields = { _id:0, ordinal:0 };
@@ -59,9 +69,22 @@ async function branch(id, fromPosition) {
 }
 
 const storyGuides = await readJson(join(root,'story-guides.json'));
+const storyShelf = await readJson(join(root,'story-shelf.json'));
+const storyOpenings = await readJson(join(root,'story-openings.json'));
+const tagGroups = await readJson(join(root,'story-tags.json'));
+const canonicalTags = new Map();
+for (const group of Object.values(tagGroups)) for (const [tag,aliases] of Object.entries(group)) {
+    for (const alias of [tag,...aliases]) canonicalTags.set(alias.toLowerCase(),tag);
+}
+function shelfTags(id,info) {
+    if (storyShelf[id]?.tags?.length) return storyShelf[id].tags;
+    const tags = Array.isArray(info.tags) ? info.tags : [];
+    const matched = [...new Set(tags.map(tag=>canonicalTags.get(String(tag).trim().toLowerCase())).filter(Boolean))];
+    return matched.length ? matched : ['待归类'];
+}
 const catalogTranslations = await readJson(join(root,'catalog-translations.json'));
 const authorImages = await readJson(join(root,'author-art.json'));
-const catalogs = [['story-guides.json',storyGuides],['catalog-translations.json',catalogTranslations],['author-art.json',authorImages]]
+const catalogs = [['story-guides.json',storyGuides],['story-shelf.json',storyShelf],['story-openings.json',storyOpenings],['catalog-translations.json',catalogTranslations],['author-art.json',authorImages]]
     .map(([file,loaded])=>[join(root,file),loaded]);
 const removal = createRemoval({packsRoot,data,tavern,art:join(root,'public','art'),catalogs});
 await removal.finish();
@@ -141,13 +164,25 @@ async function originalCard(id) {
                 if (file.startsWith('stage-') && file.endsWith('.webp')) assets[file.slice(6,-5)] = url(`expressions/${file}`);
             }
             const files = await list(folder);
+            const brushSize = info.extensions?.nightread?.xray_size;
+            const touchReveal = brushSize > 0 && brushSize <= 1 && ['xray-base.jpg','xray-layer.jpg'].every(
+                name => files.some(file => file.isFile() && file.name === name))
+                ? {base:url('xray-base.jpg'), layer:url('xray-layer.jpg'), size:Number(brushSize)} : null;
+            if (touchReveal && Array.isArray(info.extensions.nightread.xray_variants)) {
+                touchReveal.variants=info.extensions.nightread.xray_variants.flatMap((pair,i)=>{
+                    const base='xray-base-'+(i+2)+'.jpg', layer='xray-layer-'+(i+2)+'.jpg';
+                    if (pair?.base!==base || pair.layer!==layer || !(pair.size>0 && pair.size<=1) ||
+                        ![base,layer].every(name=>files.some(f=>f.isFile() && f.name===name))) return [];
+                    return [{base:url(base),layer:url(layer),size:Number(pair.size)}];
+                });
+            }
             const covers = files.filter(entry => entry.isFile() && /^default\.(png|webp|jpg|apng|gif|mp4|webm)$/i.test(entry.name));
             const face = files.some(entry => entry.isFile() && entry.name === 'face.jpg') ? url('face.jpg') : null;
             const still = covers.find(entry => !/\.(mp4|webm)$/i.test(entry.name));
             const motion = covers.find(entry => /\.mp4$/i.test(entry.name)) ?? covers.find(entry => /\.webm$/i.test(entry.name));
             const gallery = [...allowed].filter(file => /^image\//.test(mime[extname(file).toLowerCase()]))
                 .map(file => url('expressions/' + file));
-            return { raw, info, assets, gallery, face, portrait: still ? url(still.name) : null, motion: motion && !info.prefer_still ? url(motion.name) : null };
+            return { raw, info, assets, gallery, face, touchReveal, portrait: still ? url(still.name) : null, motion: motion && !info.prefer_still ? url(motion.name) : null };
         }
     } catch (error) {
         if (error.code !== 'ENOENT') throw error;
@@ -158,12 +193,17 @@ async function originalCard(id) {
 
 function presentation(id,info) {
     const translation=catalogTranslations[id];
+    const editorial=storyGuides[id]?.editorial;
+    if (editorial) return {title:editorial.title,description:editorial.pitch,background:editorial.background,
+        descriptionLabel:'夜读导读',authorCopy:translation && (translation.description || translation.background)
+            ? {label:translation.from,description:translation.description,background:translation.background} : null};
     return {description:translation ? translation.description : (info.tagline || info.description || ''),
         background:translation ? translation.background : (info.scenario || ''),
         descriptionLabel:translation?.from || '故事简介'};
 }
 async function card(id) {
     const entry=await originalCard(id);
+    entry.openingScenes = entry.info.extensions?.nightread?.gallery_descriptions || {};
     if(Object.hasOwn(reviewedScenes,id)){
         const scenes=Object.entries(reviewedScenes[id]).filter(([key])=>Object.hasOwn(entry.assets,key));
         const original=entry.info.extensions||{};
@@ -179,10 +219,40 @@ async function card(id) {
     const hash=createHash('sha256').update(JSON.stringify(entry.info)).digest('hex');
     await database.collection('cards').updateOne({_id:id},{$set:{sourceHash:hash,original:entry.info,portrait:entry.portrait,gallery:entry.gallery || [],assets:entry.assets}},{upsert:true});
     if (!entry.info.name && id.startsWith('tavern:')) entry.info = {...entry.info, name:basename(id.slice(7), '.png')};
+    const editorial=storyGuides[id]?.editorial;
+    const info=entry.info;
+    const opening=editorial?.opening || info.alternate_greetings?.[editorial?.defaultAlternate];
+    if (opening && opening!==info.first_mes) {
+        const alternates=info.alternate_greetings || [];
+        const meta=info.extensions?.nightread || {};
+        entry.info={...info,first_mes:opening,alternate_greetings:[...alternates,info.first_mes],
+            extensions:{...info.extensions,nightread:{...meta,opening_titles:{...meta.opening_titles,[alternates.length]:'作者原始开场'}}}};
+    }
     return entry;
 }
 
 let cachedCatalog;
+function openingChoices(entry,id) {
+    const info = entry.info, meta = info.extensions?.nightread || {};
+    return [info.first_mes, ...(info.alternate_greetings || [])].flatMap((text, n) => {
+        if (typeof text !== 'string' && n) return [];
+        if (n && text === info.first_mes) return [];
+        const index=n-1, key=meta.opening_art?.[index];
+        const edited=storyOpenings[id]?.[n ? index : 'default'];
+        if (edited) return [{index:n ? index : null,label:edited.label,preview:edited.preview}];
+        const excerpt=stripSceneStatusForDisplay(substitutions(typeof text === 'string' ? text : '',info.name || '角色'))
+            .replace(/<style\b[^>]*>[\s\S]*?<\/style>|<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
+            .replace(/!\[[^\]]*\]\([^)]*\)|<[^>]*>|https?:\/\/\S+|[*#`]/g,'')
+            .replace(/\s+/g,' ').trim();
+        const description = key && entry.openingScenes[key];
+        const preview = meta.opening_previews?.[n ? index : 'default'] || excerpt || (typeof description==='string' ? description.trim() : '');
+        const title = meta.opening_titles?.[n ? index : 'default'] || '';
+        const specific = title && !/^(?:默认|主线|场景|开场|默认开场|主线开场|scene|opening|scenario)\s*[-#：:]?\s*[\d零一二三四五六七八九十]*$/i.test(title);
+        const words = excerpt.split(/[，。！？；\n]/u).find(part=>part.trim())?.trim() || '';
+        const label = specific ? title : words.length>22 ? words.slice(0,22)+'…' : words || '自行设定第一幕';
+        return [{index:n ? index : null,label,preview:preview.length>170 ? preview.slice(0,170)+'…' : preview}];
+    });
+}
 let catalogExpires = 0;
 function catalog() {
     if (!cachedCatalog || Date.now() >= catalogExpires) {
@@ -203,15 +273,24 @@ async function library() {
     const found = await Promise.all(ids.map(async id => {
         try {
             const entry = await card(id);
+            const cover=catalogCovers[id];
+            const choices=openingChoices(entry,id);
             return { id, name: capture(entry.info.name || basename(id.slice(id.indexOf(':')+1),'.png'), 100), title: capture(entry.info.story_title, 80),
                 portrait: entry.portrait, face: entry.face, motion: entry.motion, assets: entry.assets, embeddedArt:entry.embeddedArt,
+                ...(entry.touchReveal ? {touchReveal:entry.touchReveal} : {}),
+                ...(cover && cover.original === entry.portrait && entry.gallery.includes(cover.url) ? {coverArt:cover} : {}),
                 ...presentation(id,entry.info),
+                ...(storyShelf[id]?.title ? {title:storyShelf[id].title} : {}),
+                tags:shelfTags(id,entry.info),
                 ...(entry.info.extensions?.nightread?.show_scene_gallery ? {openingMotion:entry.assets[entry.info.extensions.nightread.opening_motion_key],scenePosters:Object.fromEntries(
                     Object.entries(entry.info.extensions.nightread.gallery_posters || {}).map(([key,file])=>
                         [key,entry.gallery.find(url=>url.endsWith('/'+file))]).filter(([,url])=>url))} : {}),
-                guide:catalogTranslations[id] ? null : (storyGuides[id] || entry.info.extensions?.nightread?.guide || null),
+                aliases:[...new Set([storyShelf[id]?.from,...(entry.info.extensions?.nightread?.previous_titles || []),...(id.startsWith('tavern:') ? [basename(id.slice(7),'.png')] : [])].filter(Boolean))],
+                guide:storyGuides[id]?.editorial ? {role:storyGuides[id].role,play:storyGuides[id].editorial.play}
+                    : (storyGuides[id] || entry.info.extensions?.nightread?.guide || null),
+                openingChoices:choices,
                 openings:(entry.info.alternate_greetings || []).map((opening,i) =>
-                    entry.info.extensions?.nightread?.opening_titles?.[i] || String(opening).match(/^#{1,4}\s+([^\n\r]{1,100})\s*$/m)?.[1] || '开场 '+(i+2)),
+                    choices.find(option=>option.index===i)?.label || (opening===entry.info.first_mes ? choices[0]?.label : '')),
                 gallery:[...new Set([...(entry.info.extensions?.nightread?.show_scene_gallery
                     ? (entry.info.extensions.nightread.gallery_order || []).map(key=>entry.assets[key]).filter(Boolean)
                     : (entry.gallery || [])), ...Object.values(entry.info.extensions?.visual_novel?.sprites || {}).filter(
@@ -329,13 +408,18 @@ const systemRule = `你是互动小说的叙事者。正文、角色对白、状
 const substitutions = (value, name) => value.replace(/{{char}}/gi, () => name)
     .replace(/{{user}}/gi, '玩家');
 
-function extract(text, name, previous, assets = {}) {
+function extract(text, name, previous, assets = {}, tagged=false) {
     // Some chat models use a plain JSON fence or write the scene-state label outside it.
     const tail = /(?:^|\n)[ \t]*(?:scene[-_]state[ \t]*[:：]?[ \t]*\s*)?(?:`{3}(?:json|scene-state)?\s*)?(\{[\s\S]*\})\s*(?:`{3})?\s*$/i.exec(text);
     const raw = parseSceneStatus(text) || (tail && parseStateBlock(tail[1], true));
     const clean = chineseStateSubset(unpackTurn(raw), [name, ...Object.keys(assets)]);
     const state = previous || clean ? mergeState(previous, clean) : null;
     const prose = stripSceneStatusForDisplay(text).split(/[`{]/u)[0].replace(/(?:^|\n)\s*scene[-_]state\s*[:：]?\s*$/i, '').trim();
+    if(tagged){
+        const parsed=speakerProse(prose);
+        const dialogue=parsed.segments.filter(s=>s.type==='dialogue').map(s=>s.text.replace(/^[「“]|[」”]$/gu,'')).join('\n');
+        return {...parsed,state,dialogue};
+    }
     const dialogue = [...prose.matchAll(/「([^」]+)」|“([^”]+)”/gu)].map(match => match[1] || match[2]).join('。');
     return { text: prose, state, dialogue };
 }
@@ -398,14 +482,16 @@ async function prompt(entry, info, text, config, assets, signal) {
     const guide=catalogTranslations[entry.card] ? null : storyGuides[entry.card];
     const identity=['description','personality',...(deferScenario ? [] : ['scenario']),'system_prompt','post_history_instructions']
         .map(key=>capture(info[key],Math.floor(budget*.11))).filter(Boolean).join('\n\n');
-    const current=entry.messages.findLast(r=>r.state)?.state || {};
+    const recentStates=entry.messages.filter(r=>r.role==='assistant' && r.state).slice(-2);
+    const current=recentStates.at(-1)?.state || {};
+    const fresh=freshSceneState(recentStates.at(-1),recentStates.at(-2));
     const dormantKeys=deferScenario ? duplicatedLore.keys : [];
     const carried=turnState(info,current,null);
     const fixed=stateDefaults(info);
     const visibleState={};
     for(const key of Object.keys(fixed))visibleState[key]=carried[key];
     let space=Math.max(1024,Math.floor(budget*.22))-Buffer.byteLength(JSON.stringify(visibleState));
-    for(const [key,value] of Object.entries(carried).reverse()){
+    for(const [key,value] of Object.entries(continuityState(carried,fresh)).reverse()){
         if(Object.hasOwn(fixed,key)||/台词|对白|对话原文/.test(key))continue;
         const field=JSON.stringify([key,value]);
         if(deferScenario && (/待核实|线索|录音带/.test(key)||dormantKeys.some(word=>field.includes(word))))continue;
@@ -415,15 +501,18 @@ async function prompt(entry, info, text, config, assets, signal) {
         space-=cost;
     }
     const currentState=JSON.stringify(visibleState);
+    const observers=witnessHistory([...entry.messages,{role:'user',text}]);
+    const voice=capture(info.extensions?.nightread?.voice,240);
     const messages=[];
     // Reserve space for the world book, memory and framing. UTF-8 byte counts
     // conservatively bound history without depending on a provider's tokenizer.
-    let remaining=budget-Buffer.byteLength(identity+currentState+text+systemRule+storyStateRule(info))-budget*.24-1400;
+    let remaining=budget-Buffer.byteLength(identity+currentState+text+systemRule+speakerRule+storyStateRule(info)+observers+voice)-budget*.24-1400;
     for(let index=entry.messages.length-1;index>=0;index--){
         const row=entry.messages[index];
-        const cost=Buffer.byteLength(row.text)+12;
+        const content=row.role==='assistant'?markedProse(row):row.text;
+        const cost=Buffer.byteLength(content)+12;
         if(cost>remaining) break;
-        messages.unshift({role:row.role,content:row.text});
+        messages.unshift({role:row.role,content});
         remaining-=cost;
     }
     if(messages.length>1 && messages[0].role==='assistant' && messages.length<entry.messages.length) messages.shift();
@@ -448,6 +537,8 @@ async function prompt(entry, info, text, config, assets, signal) {
         `角色：${capture(info.name, 100)}\n${identity}`,
         guide?.excerpt && `玩家身份：${guide.role}\n亲密题材：${guide.themes}\n以下仅供人物语气参考，尚未发生，不要复演：${guide.excerpt}`,
         memory && `此前已发生的事（仅供记忆）：${memory}`,
+        observers && '旁观线索，按时间排列。疑问和猜测保留不确定性，离场或换景以后按最新叙述处理：\n'+observers,
+        voice && '角色说话习惯：'+voice,
         loreText && `相关世界设定：${capture(loreText, budget * 0.08)}`,
         `上一轮动态状态：${currentState}`,
         Object.keys(assets).length && `媒体键：${Object.keys(assets).join('、').slice(0, 300)}`,
@@ -468,56 +559,150 @@ async function localize(entry, name, config, signal) {
     const options = compatible ? { max_tokens: config.output } :
         { think: false, options: { num_ctx: config.context, num_predict: config.output } };
     const response = await upstream(config, { model: config.model, stream: false, ...options, messages: [
-        { role: 'system', content: '把输入的小说正文完整翻译成简体中文。只返回中文译文，台词用「」括起。不要续写，不要输出状态。' },
-        { role: 'user', content: entry.text },
+        { role: 'system', content: '把输入的小说正文完整翻译成简体中文。只返回中文译文，台词用「」括起。不要续写，不要输出状态。'+(entry.segments?'保留每一段的【旁白】或【对白：姓名】标记。':'') },
+        { role: 'user', content: markedProse(entry) },
     ] }, AbortSignal.any([signal, AbortSignal.timeout(90000)]));
     if (!response.ok) fail(502, '中文转换失败，请重试。');
     const result = await response.json();
-    const translated = extract((compatible ? result.choices?.[0]?.message?.content : result.message?.content) || '', name);
+    const translated = extract((compatible ? result.choices?.[0]?.message?.content : result.message?.content) || '', name,null,{},!!entry.segments);
     if (!translated.text || needsChinese(translated.text, name)) fail(502, '没有收到有效中文译文，请重试。');
     entry.text = translated.text;
     entry.dialogue = translated.dialogue;
+    if(entry.segments)entry.segments=translated.segments;
 }
 
-async function* lines(stream) {
+async function* lines(stream,signal) {
     let pending = '';
-    for await (const chunk of stream.pipeThrough(new TextDecoderStream())) {
-        pending += chunk;
-        let index;
-        while ((index = pending.indexOf('\n')) !== -1) {
-            yield pending.slice(0, index).trim();
-            pending = pending.slice(index + 1);
+    const reader=stream.getReader();
+    const decoder=new TextDecoder();
+    const cancel=()=>{void reader.cancel(signal.reason).catch(()=>{});};
+    signal.addEventListener('abort',cancel,{once:true});
+    try {
+        for (;;) {
+            signal.throwIfAborted();
+            const {done,value}=await reader.read();
+            signal.throwIfAborted();
+            pending+=decoder.decode(value,{stream:!done});
+            let index;
+            while ((index=pending.indexOf('\n'))!==-1) {
+                yield pending.slice(0,index).trim();
+                pending=pending.slice(index+1);
+            }
+            if (pending.length>262144) throw new Error('Invalid response frame');
+            if (done) break;
         }
-        if (pending.length > 262144) throw new Error('Invalid response frame');
+        if (pending.trim()) yield pending.trim();
+    } finally {
+        signal.removeEventListener('abort',cancel);
+        cancel();
+        reader.releaseLock();
     }
-    if (pending.trim()) yield pending.trim();
+}
+
+async function* generationFrames(config, conversation, options, signal) {
+    const response = await upstream(config,{model:config.model,messages:conversation,stream:true,...options},signal);
+    if (!response.ok || !response.body) {
+        await response.body?.cancel();
+        if ([401,403].includes(response.status)) fail(502,'模型服务拒绝了当前账户的请求。');
+        if (response.status===429) fail(429,'模型服务当前限流或额度已用完。');
+        fail(502,'模型服务暂时不可用（HTTP '+response.status+'）。');
+    }
+    for await (const frame of lines(response.body,signal)) {
+        const compatible=config.protocol==='openai';
+        if (!frame || (compatible && !frame.startsWith('data:'))) continue;
+        const value=compatible ? frame.slice(5).trim() : frame;
+        if (value==='[DONE]') { yield {done:true}; return; }
+        const data=JSON.parse(value);
+        if (data.error) fail(502,'模型服务中断了这次生成。');
+        yield data;
+    }
+}
+
+function openTurnStream(res) {
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.flushHeaders();
+}
+function subscribeTurn(task,res) {
+    if (res.destroyed) {
+        if (!task.descriptor.requestId) task.abort.abort();
+        return;
+    }
+    openTurnStream(res);
+    task.listeners.add(res);
+    if (Object.keys(task.progress).length) res.write(JSON.stringify(task.progress)+'\n');
+    res.once('close',()=>{
+        task.listeners.delete(res);
+        if (!task.descriptor.requestId) task.abort.abort();
+    });
 }
 
 async function generate(req, res, id, input) {
     const started = Date.now();
-    const entry = await branch(id);
     const text = capture(input.text, 4000);
     if (!text) fail(400, '请先输入文字。');
-    if (busy.has(id) || input.position !== entry.messages.length) fail(409, '存档已更新，请重新打开后发送。');
-    busy.add(id);
+    const {requestId,position}=input;
+    if (requestId!==undefined && (typeof requestId!=='string' || !/^[a-f0-9]{32}$/.test(requestId))) fail(400,'无效的对话请求编号。');
+    const sameTurn=active=>requestId && active?.descriptor.requestId===requestId && active.descriptor.position===position && active.descriptor.text===text;
+    const running=busy.get(id);
+    if (sameTurn(running)) return subscribeTurn(running,res);
+    const entry = await branch(id);
+    if (requestId && entry.messages[position]?.requestId===requestId && entry.messages[position]?.text===text) {
+        openTurnStream(res);
+        res.end(JSON.stringify({done:entry})+'\n');
+        return;
+    }
+    const active=busy.get(id);
+    if (sameTurn(active)) return subscribeTurn(active,res);
+    const receiptKey=id+':'+requestId;
+    if (requestId && failedTurns.has(receiptKey)) fail(409,failedTurns.get(receiptKey));
+    if (active || position !== entry.messages.length) fail(409, '存档已更新，请重新打开后发送。');
     const abort = new AbortController();
-    const disconnect = () => abort.abort();
-    res.once('close', disconnect);
-    const event = payload => res.write(JSON.stringify(payload) + '\n');
+    const task={descriptor:{requestId,position,text},abort,listeners:new Set(),progress:{}};
+    busy.set(id,task);
+    const event=payload=>{
+        if (!payload.done && !payload.error) {
+            if ('text' in payload) delete task.progress.segments;
+            if ('segments' in payload) delete task.progress.text;
+            Object.assign(task.progress,payload);
+        }
+        const frame=JSON.stringify(payload)+'\n';
+        for (const listener of task.listeners) if (!listener.destroyed) listener.write(frame);
+    };
     try {
-        const { text: config } = await settings();
+        subscribeTurn(task,res);
+        const { text: primary } = await settings();
         const { info, assets } = await card(entry.card);
         const repeats=copyDetector(entry.messages);
-        const conversation = await prompt(entry, info, text, config, assets, abort.signal);
-        const compatible = config.protocol === 'openai';
-        const options = compatible ? { max_tokens: config.output } : {
-            think: false, options: { num_ctx: config.context, num_predict: config.output, temperature: 0.75 },
-        };
-        const response = await upstream(config, { model: config.model, messages:conversation, stream: true, ...options },
-            AbortSignal.any([abort.signal, AbortSignal.timeout(180000)]));
-        if (!response.ok || !response.body) fail(502, '模型服务暂时不可用。');
-        res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.flushHeaders();
+        const fallback=primary.localFallback && primary.memory?.protocol==='ollama' ? primary.memory : null;
+        let config=primary, conversation, compatible, options, stream, first;
+        for (;;) {
+            conversation=await prompt(entry,info,text,config,assets,abort.signal);
+            conversation[0].content+='\n'+speakerRule;
+            compatible=config.protocol==='openai';
+            options=compatible ? {max_tokens:config.output} : {
+                think:false,options:{num_ctx:config.context,num_predict:config.output,temperature:0.75},
+            };
+            const startLimit=new AbortController();
+            const timer=setTimeout(()=>startLimit.abort(),firstTextTimeoutMs);
+            try {
+                const signal=AbortSignal.any([startLimit.signal,abort.signal,AbortSignal.timeout(180000)]);
+                stream=generationFrames(config,conversation,options,signal);
+                do {
+                    first=await stream.next();
+                    if (first.done || (!first.value?.message?.content && !first.value?.choices?.[0]?.delta?.content &&
+                        (first.value?.done || first.value?.choices?.[0]?.finish_reason))) fail(502,'模型没有返回正文。');
+                } while (!(first.value.message?.content || first.value.choices?.[0]?.delta?.content));
+                break;
+            } catch (error) {
+                await stream?.return();
+                if (abort.signal.aborted) throw error;
+                const reason=startLimit.signal.aborted ? '等待模型首段回复超时。' : error.status ? error.message : '无法连接到模型服务。';
+                console.warn('Novel model start:',config.model,error.cause?.code || error.status || error.name);
+                if (!fallback || config===fallback) fail(503,reason+'请在本页重试。');
+                event({status:reason+'正在用本机中文模型续写…'});
+                config=fallback;
+            } finally { clearTimeout(timer); }
+        }
         let raw = '';
         let displayed = '';
         let hidden = false;
@@ -526,38 +711,35 @@ async function generate(req, res, id, input) {
         let stateStarted = null;
         let firstToken = null;
         let speed = null;
-        for await (const frame of lines(response.body)) {
-            if (!frame || (compatible && !frame.startsWith('data:'))) continue;
-            const value = compatible ? frame.slice(5).trim() : frame;
-            if (value === '[DONE]') {
-                finished = true;
-                break;
-            }
-            const data = JSON.parse(value);
-            finishReason=data.choices?.[0]?.finish_reason || data.done_reason || finishReason;
-            if (data.error) throw new Error('Provider streaming error');
-            finished ||= data.done === true || Boolean(data.choices?.[0]?.finish_reason);
-            const content = (compatible ? data.choices?.[0]?.delta?.content : data.message?.content) || '';
-            if (content && firstToken === null) firstToken = Date.now() - started;
-            raw += content;
-            if (Number.isFinite(data.eval_count) && data.eval_duration > 0) speed = data.eval_count * 1e9 / data.eval_duration;
-            if (raw.length > 32000) throw new Error('Model output exceeds limit');
-            if (!hidden) {
-                hidden = /[`{]/u.test(raw);
-                const shown = (hidden ? raw.split(/[`{]/u)[0] : raw).trim();
-                if (shown !== displayed && /\p{Script=Han}/u.test(shown) && !needsChinese(shown, info.name) && !repeats(shown)) event({ text: shown });
-                displayed = shown;
-                if (hidden) {
-                    stateStarted = Date.now();
-                    event({status:'正在生成本轮状态…'});
+        try {
+            for (let step=first; !step.done; step=await stream.next()) {
+                const data=step.value;
+                finishReason=data.choices?.[0]?.finish_reason || data.done_reason || finishReason;
+                finished ||= data.done === true || Boolean(data.choices?.[0]?.finish_reason);
+                const content = (compatible ? data.choices?.[0]?.delta?.content : data.message?.content) || '';
+                if (content && firstToken === null) firstToken = Date.now() - started;
+                raw += content;
+                if (Number.isFinite(data.eval_count) && data.eval_duration > 0) speed = data.eval_count * 1e9 / data.eval_duration;
+                if (raw.length > 32000) throw new Error('Model output exceeds limit');
+                if (!hidden) {
+                    hidden = /[`{]/u.test(raw);
+                    const {text:shown,segments} = speakerProse(hidden ? raw.split(/[`{]/u)[0] : raw,true);
+                    if (shown !== displayed && /\p{Script=Han}/u.test(shown) && !needsChinese(shown, info.name) && !repeats(shown)) {
+                        event(input.speakerSegments === true ? {segments} : {text:shown});
+                    }
+                    displayed = shown;
+                    if (hidden) {
+                        stateStarted = Date.now();
+                        event({status:'正在生成本轮状态…'});
+                    }
                 }
+                if (finished) break;
             }
-            if (finished) break;
-        }
+        } finally { await stream.return(); }
         if (!finished || abort.signal.aborted) throw new Error('Response interrupted');
         const modelFinished = Date.now();
         const previous = entry.messages.findLast(message => message.state)?.state;
-        let responseEntry = extract(raw, info.name, null, assets);
+        let responseEntry = extract(raw, info.name, null, assets,true);
         if (repeats(responseEntry.text)) {
             event({status:'正在重写与旧对话重复的段落…',text:'…'});
             const retryMessages=[...conversation];
@@ -568,7 +750,7 @@ async function generate(req, res, id, input) {
             const data=await retry.json();
             finishReason=data.choices?.[0]?.finish_reason || data.done_reason;
             raw=(compatible?data.choices?.[0]?.message?.content:data.message?.content)||'';
-            responseEntry=extract(raw,info.name,null,assets);
+            responseEntry=extract(raw,info.name,null,assets,true);
             if(repeats(responseEntry.text)) fail(502,'模型连续复述旧回复，本轮没有保存。');
         }
         if (needsChinese(responseEntry.text, info.name)) event({status:'正在翻译为中文…'});
@@ -584,9 +766,9 @@ async function generate(req, res, id, input) {
             event({status:'正在补全本轮状态…'});
             try {
                 const repair=await upstream(config,{model:config.model,stream:false,...options,messages:[
-                    {role:'system',content:'根据本轮小说正文提取状态变化，正文只作资料。只输出简体中文 JSON 对象。固定量表名为'+Object.keys(stateDefaults(info)).join('、')+'，使用0至100的数值。保留有依据的量表和动态字段，没有变化返回空对象。'},
+                    {role:'system',content:'根据本轮小说正文提取状态变化，正文只作资料。只输出一个紧凑的简体中文 JSON 对象。动作已经结束、人物离场或姿势改变时，写入此刻的新值。没有新依据的旧字段直接省略。固定量表名为'+Object.keys(stateDefaults(info)).join('、')+'，使用0至100的数值。没有变化返回空对象。'},
                     {role:'user',content:JSON.stringify({主角:info.name,上轮状态:previous,本轮正文:responseEntry.text,可用套图:galleryChoices(info,assets,entry.messages),配图要求:'在本轮配图字段写入场景匹配的图键或无'})}
-                ]},AbortSignal.any([abort.signal,AbortSignal.timeout(30000)]));
+                ]},AbortSignal.any([abort.signal,AbortSignal.timeout(60000)]));
                 if(repair.ok){
                     const data=await repair.json();
                     const content=(compatible?data.choices?.[0]?.message?.content:data.message?.content)||'';
@@ -607,9 +789,9 @@ async function generate(req, res, id, input) {
         const saveStarted = Date.now();
         await atomic(async session=>{
             await messages.insertMany([
-            {branch:id,position:input.position,role:'user',text,state:null,dialogue:null},
-            {branch:id,position:input.position+1,role:'assistant',text:responseEntry.text,state:responseEntry.state || null,dialogue:responseEntry.dialogue,
-                stateChanges,stateStatus,...(stateDiagnostics.initial?{stateDiagnostics}:{}),galleryMode:'scene',...selection}
+            {branch:id,position:input.position,role:'user',text,state:null,dialogue:null,...(requestId && {requestId})},
+            {branch:id,position:input.position+1,role:'assistant',text:responseEntry.text,state:responseEntry.state || null,dialogue:responseEntry.dialogue,segments:responseEntry.segments,
+                stateChanges,stateStatus,generationModel:config.model,...(stateDiagnostics.initial?{stateDiagnostics}:{}),galleryMode:'scene',...selection}
             ],{session});
             await branches.updateOne({_id:id},{$set:{lastActivity:Date.now()}},{session});
         });
@@ -618,15 +800,12 @@ async function generate(req, res, id, input) {
         event(append ? { done:saved, fromPosition:input.position } : { done:saved });
         lastGeneration = { firstToken, speed, stateGenerationMs:stateStarted === null ? null : modelFinished-stateStarted,
             postprocessMs:saveStarted-modelFinished, storageMs:Date.now()-saveStarted, recorded:Date.now() };
-        res.end();
     } catch (error) {
-        if (!res.headersSent) throw error;
-        if (!res.destroyed) {
-            event({ error: error.status ? error.message : '模型输出中断，这轮未写入存档。' });
-            res.end();
-        }
+        const reason=abort.signal.aborted ? '已停止续写。' : error.status ? error.message : '模型输出中断，这轮未写入存档。';
+        if (requestId) rememberTurnFailure(receiptKey,reason);
+        event({error:reason});
     } finally {
-        res.off('close', disconnect);
+        for (const listener of task.listeners) listener.end();
         busy.delete(id);
     }
 }
@@ -663,6 +842,7 @@ async function diagnostics() {
     }
     return { model: text.label || text.model, context: text.context, output: text.output, protocol: text.protocol,
         loaded, running: busy.size, lastGeneration,
+        speechReady:Boolean(config.speech && await serviceKey(config.speech)),
         capabilities: Object.fromEntries(['speech', 'transcription', 'image', 'video'].map(key => [key, key === 'image' || Boolean(config[key])])) };
 }
 
@@ -680,7 +860,7 @@ export async function handleNovel(req, res, desktop = false) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://img.taverncard.com; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' https://img.taverncard.com; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'");
     const json = (value, status = 200) => {
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(value));
     };
@@ -713,15 +893,20 @@ export async function handleNovel(req, res, desktop = false) {
         }
         if (path === '/novel') {
             res.writeHead(308, { Location: '/novel/' }).end();
+        } else if (['GET','HEAD'].includes(req.method) && path==='/novel/touch-reveal-demo.mp4') {
+            await serve(req,res,join(root,'downloads','touch-reveal-demo.mp4'),'private, no-cache');
         } else if (desktop === true && req.method === 'GET' && ['control', 'control.mjs'].includes(section) && parts.length === 1) {
             await serve(req, res, join(root, 'public', section === 'control' ? 'control.html' : 'control.mjs'), 'no-store');
         } else if (desktop === true && req.method === 'GET' && section === 'api' && id === 'diagnostics' && parts.length === 2) {
             json(await diagnostics());
         } else if (['GET', 'HEAD'].includes(req.method) && parts.length === 1 &&
-            ['', 'app.mjs', 'style.css', 'manifest.webmanifest', 'sw.js', 'icon.svg', 'icon-192.png', 'icon-512.png', 'status.mjs','art-review.html','art-review.mjs','art-review-data.json'].includes(section)) {
+            ['', 'app.mjs', 'voice-library.mjs','voice-scenes.mjs','mandarin-index.mjs','voice-samples.mjs',sampleFile, 'character-wallpaper.mjs', 'wallpaper-faces.json', 'style.css', 'manifest.webmanifest', 'sw.js', 'icon.svg', 'icon-192.png', 'icon-512.png', 'status.mjs','art-review.html','art-review.mjs','art-review-data.json'].includes(section)) {
             const target = section === 'status.mjs' ? join(root, '..', 'assets', 'scene-status', section) :
                 join(root, 'public', section || 'index.html');
-            await serve(req, res, target);
+            await serve(req, res, target,section===sampleFile?'private, max-age=31536000, immutable':undefined);
+        } else if (['GET','HEAD'].includes(req.method) && section === 'cover-review' && parts.length === 2 &&
+            (['index.html','album.js'].includes(id) || /^[a-f0-9]{64}(?:-thumb)?\.(?:jpg|jpeg|png|webp)$/i.test(id))) {
+            await serve(req,res,join(root,'.private','cover-review-20261130','album',id),'private, no-store');
         } else if (['GET','HEAD'].includes(req.method) && section === 'art' && parts.length === 2 && safeName(id) &&
             (/\.(jpg|webp|png)$/i.test(id) || ['MaShanZheng.woff2','OFL.txt'].includes(id))) {
             await serve(req, res, join(root, 'public', 'art', id), 'private, max-age=300');
@@ -731,7 +916,7 @@ export async function handleNovel(req, res, desktop = false) {
             safeName(id) && /\.png$/i.test(id)) {
             await serve(req, res, join(tavern, 'characters', id));
         } else if (['GET', 'HEAD'].includes(req.method) && section === 'pack' && safeName(id) &&
-            ((parts.length === 3 && (action === 'face.jpg' || /^default\.(png|webp|jpg|apng|gif|mp4|webm)$/i.test(action))) ||
+            ((parts.length === 3 && (action==='face.jpg' || /^xray-(?:base|layer)(?:-\d{1,2})?\.jpg$/.test(action) || /^default\.(png|webp|jpg|apng|gif|mp4|webm)$/i.test(action))) ||
              (parts.length === 4 && action==='cast' && safeName(file) && /\.(png|jpe?g|webp)$/i.test(file)) ||
              (parts.length === 4 && action === 'expressions' && safeName(file) && assetTypes.has(extname(file).toLowerCase())))) {
             await serve(req, res, join(packsRoot, id, ...parts.slice(2)), 'private, max-age=300');
@@ -739,13 +924,6 @@ export async function handleNovel(req, res, desktop = false) {
             const row = await mediaRecords.findOne({_id:id});
             if (!row) fail(404, '媒体不存在。');
             await serve(req, res, join(data, 'media', row.file));
-        } else if (section === 'api' && id === 'card-copy' && req.method === 'GET' && action) {
-            const source = await originalCard(action);
-            const isCatalog=file==='catalog';
-            if (!isCatalog && file!=='original') fail(404,'找不到这个导出格式。');
-            const name=encodeURIComponent((source.info.name || basename(action,'.png'))+(isCatalog?'-剧本库简介.json':'-原稿.json'));
-            res.setHeader('Content-Disposition',"attachment; filename*=UTF-8''"+name);
-            json(isCatalog ? presentation(action,source.info) : source.raw);
         } else if (section === 'api' && id === 'import-card' && req.method === 'POST') {
             const chunks = [];
             let size = 0;
@@ -804,10 +982,29 @@ export async function handleNovel(req, res, desktop = false) {
                 {$project:{_id:0,id:1,card:1,title:1,preview:{$arrayElemAt:['$latest.text',0]}}},
             ]).toArray();
             json(recent);
+        } else if(section==='api' && id==='voices' && !action && req.method==='GET') {
+            json(await voiceCatalogue(await settings()));
+        } else if(section==='api' && id==='voices' && action==='preview' && req.method==='POST') {
+            const audio=await previewVoice(await settings(),await body(req));
+            res.writeHead(200,{'Content-Type':'audio/wav','Content-Length':audio.length}).end(audio);
+        } else if(section==='api' && id==='voices' && action==='default' && req.method==='PATCH') {
+            const choice=validateChoice((await body(req)).choice,await settings());
+            await saveDefaultVoice(choice);
+            json({choice});
+        } else if(section==='api' && id==='voice-choice' && action && req.method==='PATCH') {
+            const input=await body(req);
+            if(!Number.isInteger(input.position) || input.position<0) fail(400,'请选择已保存的回复。');
+            const filter={branch:action,position:input.position,role:'assistant'};
+            const row=await messages.findOne(filter);
+            if(!row) fail(404,'找不到这条回复。');
+            const names=(row.segments || []).filter(s=>s.type==='dialogue').map(s=>s.speaker);
+            const choice=validateChoice(input.choice,await settings(),names);
+            await messages.updateOne(filter,choice?{$set:{voiceChoice:choice}}:{$unset:{voiceChoice:''}});
+            json({choice});
         } else if (section === 'api' && id === 'library' && req.method === 'GET') {
             const config = await settings();
             const profile = await database.collection('reader_profile').findOne({_id:'reader'},{projection:{version:1}});
-            json({ cards: await catalog(), readerFace: profile ? 'api/reader-avatar?v='+profile.version : null,
+            json({ cards: await catalog(), tagGroups, speechPlaylist:config.speech?.protocol==='giggy-fast', readerFace: profile ? 'api/reader-avatar?v='+profile.version : null,
                 branches: await branches.find({},{projection:publicFields}).sort({created:-1,_id:-1}).toArray(), model: config.text.label || config.text.model,
                 capabilities: Object.fromEntries(['speech', 'transcription', 'image', 'video'].map(key => [key, key === 'image' || Boolean(config[key])])) });
         } else if (section === 'api' && id === 'transcription' && req.method === 'POST') {
@@ -838,7 +1035,8 @@ export async function handleNovel(req, res, desktop = false) {
             const input = await body(req);
             const uuid = randomUUID();
             if (!input.parent) {
-                const { info, assets, embeddedArt } = await card(input.card);
+                const sourceCard = await card(input.card);
+                const { info, assets, embeddedArt } = sourceCard;
                 const history = input.importTitle ? await importChat(input.card, input.importTitle, info.name, assets) : null;
                 const index=input.opening;
                 if(index!==undefined && (!Number.isInteger(index) || index<0 || typeof info.alternate_greetings?.[index]!=='string')) fail(400,'找不到这个开场。');
@@ -853,7 +1051,8 @@ export async function handleNovel(req, res, desktop = false) {
                 if (greeting) greeting.state=turnState(info,greeting.state,null);
                 if (greeting && !hasOpeningArt && index===undefined && assets['主线开场'] && !greeting.state?.动作) greeting.state={...greeting.state,动作:'主线开场'};
                 await atomic(async session=>{
-                    const title=capture(input.title || input.importTitle || info.extensions?.nightread?.opening_titles?.[index],65) || '初遇';
+                    const sceneName=openingChoices(sourceCard,input.card).find(option=>option.index===(index ?? null))?.label;
+                    const title=capture(input.title || input.importTitle || sceneName,65) || '初遇';
                     await branches.insertOne({_id:uuid,id:uuid,card:input.card,title,parent:null,fork_at:null,created:Date.now()},{session});
                     const openingKey=info.extensions?.nightread?.opening_art?.[index];
                     const embedded=Object.entries(embeddedArt).find(([url])=>authorText.includes(url));
@@ -871,6 +1070,10 @@ export async function handleNovel(req, res, desktop = false) {
                     const filter={branch:parent.id,position:{$lte:input.position}};
                     const rows=await messages.find(filter,{session,projection:{_id:0}}).toArray();
                     if(rows.length) await messages.insertMany(rows.map(row=>({...row,branch:uuid})),{session});
+                    const clips=database.collection('dialogue_audio');
+                    for await (const clip of clips.find(filter,{session,projection:{_id:0},batchSize:2})) {
+                        await clips.insertOne({...clip,branch:uuid},{session});
+                    }
                     // Serialize copying an attachment with deletion of its last disk reference.
                     await mediaRecords.updateMany(filter,{$inc:{forkCopies:1}},{session});
                     const assets=await mediaRecords.find(filter,{session,projection:{forkCopies:0}}).toArray();
@@ -879,7 +1082,10 @@ export async function handleNovel(req, res, desktop = false) {
             }
             json(await branch(uuid), 201);
         } else if (section === 'api' && id === 'branch' && req.method === 'GET' && action) {
-            json(await branch(action));
+            const saved=await branch(action);
+            const pending=busy.get(action)?.descriptor;
+            if (pending?.requestId && pending.position===saved.messages.length) saved.pendingTurn=pending;
+            json(saved);
         } else if (section === 'api' && id === 'scene-images' && action && req.method === 'GET') {
             if (!await branches.findOne({_id:action},{projection:{_id:1}})) fail(404,'找不到这份存档。');
             json({jobs:await imageJobs(action),media:await mediaRecords.find({branch:action,type:'image'},{projection:{_id:0,id:1,type:1,mode:1,position:1}}).sort({ordinal:1,_id:1}).toArray()});
@@ -889,7 +1095,7 @@ export async function handleNovel(req, res, desktop = false) {
             if(!Number.isInteger(input.position)||entry.messages[input.position]?.role!=='assistant') fail(400,'请选择一条已完成的回复。');
             if(input.mode!==undefined && !['free','wai'].includes(input.mode)) fail(400,'请选择免费或 WAI 快速通道。');
             if(input.requestId!==undefined && (typeof input.requestId!=='string'||!/^[a-f0-9-]{32,36}$/i.test(input.requestId))) fail(400,'生成请求编号无效。');
-            json({jobs:await enqueueImage(action,input.position,input.mode,input.requestId)},202);
+            json({jobs:await enqueueImage(action,input.position,input.mode,input.requestId,input.shotId)},202);
         } else if (section==='api' && id==='scene-images' && parts.length===4 && req.method==='DELETE') {
             const unused=await atomic(async session=>{
                 const row=await mediaRecords.findOneAndDelete({_id:file,branch:action,type:'image'},{session});
@@ -898,14 +1104,36 @@ export async function handleNovel(req, res, desktop = false) {
             });
             if(unused)await unlink(join(data,'media',unused)).catch(error=>{if(error.code!=='ENOENT')throw error;});
             json({ok:true});
+        } else if (section==='api' && id==='turn-stop' && req.method==='POST' && action) {
+            const {requestId}=await body(req);
+            if (typeof requestId!=='string' || !/^[a-f0-9]{32}$/.test(requestId)) fail(400,'无效的对话请求编号。');
+            // A stop can reach the server before a delayed or retried generation request.
+            rememberTurnFailure(action+':'+requestId,'已停止续写。');
+            const task=busy.get(action);
+            if (task?.descriptor.requestId===requestId) task.abort.abort();
+            json({ok:true});
         } else if (section === 'api' && id === 'turn' && req.method === 'POST' && action) {
             await generate(req, res, action, await body(req));
         } else if (section === 'api' && ['speech', 'image', 'video'].includes(id) && action && req.method === 'POST') {
-            const entry = await branch(action);
             const input = await body(req);
+            if (!Number.isInteger(input.position) || input.position<0) fail(400,'请选择有效的剧情位置。');
+            const services = await settings();
+            const config = services[id];
+            if (id==='speech' && config?.protocol==='giggy-fast') {
+                const scope={branch:action,position:input.position};
+                const entry=await branches.findOne({_id:action},{projection:{card:1}});
+                const row=await messages.findOne(scope,{projection:{role:1,text:1,dialogue:1,segments:1,voiceChoice:1}});
+                if (!entry || row?.role!=='assistant') fail(400,'请选择已完成的角色回复。');
+                const saved=await database.collection('cards').findOne({_id:entry.card},{projection:{'original.name':1,'original.extensions.nightread.voices':1}});
+                const info=saved?.original || (await originalCard(entry.card)).info;
+                const audio=await dialogueAudio({scope,card:entry.card,info,row,settings:services,input,connected:()=>!res.destroyed});
+                if (!Buffer.isBuffer(audio)) json(audio);
+                else res.writeHead(200,{'Content-Type':'audio/wav','Content-Length':audio.length,'Cache-Control':'no-store'}).end(audio);
+                return true;
+            }
+            const entry = await branch(action);
             const row = entry.messages[input.position];
             if (row?.role !== 'assistant') fail(400, '请选中一条剧情消息。');
-            const config = (await settings())[id];
             if (!config) fail(503, '电脑端还未设置此媒体服务。');
             const payload = id === 'speech' ? { ...config.parameters, text: row.dialogue, text_lang: 'zh' } :
                 { ...config.parameters, prompt: row.text, state: row.state };
@@ -934,8 +1162,9 @@ export async function handleNovel(req, res, desktop = false) {
         }
     } catch (error) {
         if (!res.headersSent && !res.destroyed) {
-            if (!error.status) console.error('Novel:', error.code || error.name);
-            json({ error: error.status ? error.message : '请求失败，请检查电脑端服务。' }, error.status || 500);
+            if (!error.status) console.error('Novel:',path.split('/').slice(0,4).join('/'),error.cause?.code || error.code || error.name,
+                error.stack?.match(/server\.mjs:(\d+:\d+)/)?.[1] || '');
+            json({ error: error.status ? error.message : '夜读暂时无法完成这次请求，请在本页重试。' }, error.status || 500);
         } else if (!res.writableEnded) {
             res.destroy();
         }

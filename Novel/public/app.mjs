@@ -1,4 +1,5 @@
 import { displayStateLabel, displayStateValue, readMeter } from './status.mjs';
+import { characterWallpaper } from './character-wallpaper.mjs';
 
 const $ = id => document.getElementById(id);
 const reading = $('reading');
@@ -6,7 +7,7 @@ const composer = $('composer');
 const input = $('input');
 const recognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition;
 const nativePhone = navigator.userAgent.includes('NightReadPhone/');
-window.novelCallInput = text => { if ($('call').open && !turn) void send(text); };
+window.novelCallInput = text => { if ($('call').open && !currentTurn()) void send(text); };
 window.novelCallError = text => { $('call').close(); sayStatus(text); };
 const mediaType = url => /\.(mp4|webm)$/i.test(url || '') ? 'video' : /\.(mp3|wav|ogg)$/i.test(url || '') ? 'audio' : 'img';
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -23,23 +24,56 @@ let catalogTime = 0;
 let inboxCache;
 let inboxTime = 0;
 let branch;
-let turn;
+const turns=new Map();
+const savedLengths=new Map();
+const turnErrors=new Map();
+const currentTurn=()=>turns.get(branch?.id);
 let selectedCard;
 let activePortrait;
+let activeMotion;
+let animatedCharacter;
 let recognition;
 let speech;
-let speechVersion = 0;
+const dialogueHistory=new Map();
+let audioContext;
+let callSession=0;
 let notice = '';
 let opening = false;
+let navigationVersion=0;
 let pendingPage;
 let toastTimer;
 let readingReturn = 'chat';
 let detailId = null;
 let bookReturn;
+const selectedBookTags = new Set();
 const drafts = new Map();
+// A document's blob URL stays readable by same-origin tabs until that document unloads.
+const recoveryWindow=URL.createObjectURL(new Blob(['1']));
+const draftCopies=new Map();
+let recoveryDatabase;
+function saveDraftCopy(owner,text) {
+    let key=draftCopies.get(owner);
+    if (!key && !text) return;
+    if (!key) {
+        key='nightread:recovered:'+owner+':'+randomRequestId();
+        draftCopies.set(owner,key);
+    }
+    try {
+        if (text) {
+            localStorage.setItem(key,JSON.stringify({text,window:recoveryWindow}));
+            sessionStorage.setItem('nightread:draft-key:'+owner,key);
+        }
+        else {
+            localStorage.removeItem(key);
+            sessionStorage.removeItem('nightread:draft-key:'+owner);
+            draftCopies.delete(owner);
+        }
+    } catch { /* The tab also keeps a session copy. */ }
+}
 function rememberDraft() {
     if (!branch) return;
     const key = 'nightread:draft:'+branch.id;
+    saveDraftCopy(branch.id,input.value);
     if (input.value) drafts.set(key,input.value);
     else drafts.delete(key);
     try {
@@ -47,7 +81,44 @@ function rememberDraft() {
         else sessionStorage.removeItem(key);
     } catch { /* The in-memory copy remains available in this tab. */ }
 }
+function discardBranchDrafts(ids) {
+    for (const id of ids) {
+        drafts.delete('nightread:draft:'+id);
+        draftCopies.delete(id);
+        try {
+            for (const name of ['draft','draft-key','turn']) sessionStorage.removeItem('nightread:'+name+':'+id);
+            for (const key of Object.keys(localStorage)) {
+                if (key==='nightread:turn:'+id || ['recovered','turn','stop'].some(name=>key.startsWith('nightread:'+name+':'+id+':')))
+                    localStorage.removeItem(key);
+            }
+        } catch {}
+        if (branch?.id===id) { input.value=''; resizeInput(); }
+    }
+}
+window.addEventListener('storage',event=>{
+    if (event.key==='nightread:discard-drafts' && event.newValue) {
+        try {
+            const ids=JSON.parse(event.newValue);
+            if (!Array.isArray(ids)) return;
+            discardBranchDrafts(ids);
+            if (ids.includes(branch?.id)) leaveDeletedBranch();
+        } catch {}
+    }
+});
+function leaveDeletedBranch() {
+    branch=null;
+    selectCard(null); renderBranch();
+    catalogTime=inboxTime=0;
+    void showShelf('chat');
+}
 window.addEventListener('pagehide',rememberDraft);
+window.addEventListener('pagehide',()=>{
+    for (const turn of turns.values()) if (turn.authored) rememberTurn(turn,true);
+});
+window.addEventListener('pageshow',event=>{
+    if (event.persisted) for (const turn of turns.values()) if (turn.authored) rememberTurn(turn);
+});
+window.addEventListener('pagehide',stopSpeech);
 const inboxView = {query:'',searchOpen:false,forks:false,top:0};
 const sceneJobs = new Map();
 const sceneSubmitting = new Set();
@@ -69,12 +140,99 @@ function enlargeImage(media, label, className) {
     return button;
 }
 
+function showTouchArt(card) {
+    const options=[card.touchReveal,...(card.touchReveal.variants || [])];
+    let active=options[0];
+    const dialog = $('art-viewer'), host = $('full-art');
+    const frame = element('div','','touch-art');
+    const front = image(active.base), under = image(active.layer);
+    under.hidden=true;
+    const overlay=document.createElement('canvas');
+    const ctx=overlay.getContext('2d');
+    front.alt = card.name;
+    frame.append(front,under,overlay);
+    const hint = element('p','正在载入互动图…','touch-hint');
+    host.replaceChildren(frame,hint);
+    open(dialog);
+    let pointer = null;
+    function reset() {
+        pointer = null;
+        frame.classList.remove('touch-active');
+        ctx.clearRect(0,0,overlay.width,overlay.height);
+    }
+    function resize() {
+        reset();
+        if (!front.naturalWidth) return;
+        const scale = Math.min(host.clientWidth/front.naturalWidth,host.clientHeight/front.naturalHeight);
+        frame.style.width = front.naturalWidth * scale + 'px';
+        frame.style.height = front.naturalHeight * scale + 'px';
+        const density=Math.min(devicePixelRatio || 1,3);
+        overlay.width=Math.max(1,Math.round(front.naturalWidth*scale*density));
+        overlay.height=Math.max(1,Math.round(front.naturalHeight*scale*density));
+    }
+    const observer = new ResizeObserver(resize);
+    observer.observe(host);
+    function move(event) {
+        if (pointer !== event.pointerId) return;
+        const rect = frame.getBoundingClientRect();
+        const x = event.clientX-rect.left, y = event.clientY-rect.top;
+        frame.classList.toggle('touch-active',x>=0 && x<=rect.width && y>=0 && y<=rect.height);
+        ctx.clearRect(0,0,overlay.width,overlay.height);
+        if (!frame.classList.contains('touch-active')) return;
+        const diameter = overlay.width * active.size;
+        ctx.drawImage(brush,x*overlay.width/rect.width-diameter/2,y*overlay.height/rect.height-diameter/2,diameter,diameter);
+        ctx.globalCompositeOperation='source-in';
+        ctx.drawImage(under,0,0,overlay.width,overlay.height);
+        ctx.globalCompositeOperation='source-over';
+    }
+    frame.onpointerdown = event => {
+        if (pointer !== null || event.button !== 0 || !frame.classList.contains('touch-ready')) return;
+        pointer = event.pointerId;
+        frame.setPointerCapture(pointer);
+        move(event);
+    };
+    frame.onpointermove = move;
+    frame.onpointerup = frame.onpointercancel = frame.onlostpointercapture = event => {
+        if (event.pointerId === pointer) reset();
+    };
+    dialog.addEventListener('close',()=>{
+        observer.disconnect();
+        if (frame.parentElement===host) host.replaceChildren();
+    },{once:true});
+    const brush = new Image();
+    brush.src='art/nightread-xray-brush.png';
+    let revision=0;
+    async function loadPair(pair) {
+        const version=++revision;
+        reset();
+        frame.classList.remove('touch-ready');
+        active=pair;
+        front.src=pair.base;
+        under.src=pair.layer;
+        hint.textContent='正在载入互动图…';
+        try {
+            await Promise.all([front.decode(),under.decode(),brush.decode()]);
+            if (version!==revision || !frame.isConnected) return;
+            resize();
+            frame.classList.add('touch-ready');
+            hint.textContent='按住图片并拖动，松手复原';
+        } catch { if(version===revision) hint.textContent='互动图未载入，请关闭后重试'; }
+    }
+    if (options.length>1) {
+        const selector=element('select','','touch-variants');
+        selector.setAttribute('aria-label','选择显露画面');
+        options.forEach((_,i)=>selector.add(new Option('画面 '+(i+1)+' / '+options.length,String(i))));
+        selector.onchange=()=>void loadPair(options[selector.selectedIndex]);
+        host.append(selector);
+    }
+    void loadPair(active);
+}
+
 function updateSceneSlot(slot, message, owner) {
     slot.replaceChildren();
     const key=owner+':'+message.position;
     const job=sceneJobs.get(key);
     slot.dataset.signature=JSON.stringify([job,message.media || [],sceneSubmitting.has(key)]);
-    const waiting=job && ['queued','preparing','submitting','waiting','rendering'].includes(job.status);
     const state=message.state||{};
     const stage=selectedCard?.assets?.[message.galleryKey] || message.galleryMode!=='scene' && [state.动作,state.当前动作,state.服装阶段,state.表情,state.当前表情]
         .map(value=>typeof value==='string' && !/^插画\d+$/.test(value) ? selectedCard?.assets?.[value] : null)
@@ -110,27 +268,38 @@ function updateSceneSlot(slot, message, owner) {
     mode.setAttribute('aria-label','生图通道');
     mode.add(new Option('慢速 · 免费','free'));
     mode.add(new Option('快速 · WAI（付费）','wai'));
-    mode.value=waiting?(job.mode||'free'):(sceneModes.get(key)||'free');
-    mode.onchange=()=>sceneModes.set(key,mode.value);
-    const again=generated.length || ['failed','done'].includes(job?.status);
+    mode.value=sceneModes.get(key)||'free';
+    mode.onchange=()=>{sceneModes.set(key,mode.value);updateSceneSlot(slot,message,owner)};
+    const shotId=job?.shots?.[mode.value];
+    const again=generated.length || job;
     const labels={queued:'等待准备画面…',preparing:'正在准备画面…',submitting:'正在提交图片…',waiting:'正在排队生成…',rendering:'WAI 正在生成…'};
-    const button=element('button',sceneSubmitting.has(key)?'正在提交…':waiting?labels[job.status]:again?'再生成一张':'生成实况图','button scene-generate');
-    mode.disabled=button.disabled=sceneSubmitting.has(key)||Boolean(waiting);
-    button.onclick=async()=>{
+    const button=element('button',sceneSubmitting.has(key)?'正在提交…':shotId?'原分镜重画':again?'再生成一张':'生成实况图','button scene-generate');
+    mode.disabled=button.disabled=sceneSubmitting.has(key);
+    const generate=async reuse=>{
         sceneSubmitting.add(key);updateSceneSlot(slot,message,owner);
         try{
             const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
-            const result=await request('scene-images/'+owner,{position:message.position,mode:mode.value,requestId});
+            const result=await request('scene-images/'+owner,{position:message.position,mode:mode.value,requestId,...(reuse?{shotId}:{})});
             sceneRevision++;
             for(const row of result.jobs)sceneJobs.set(owner+':'+row.position,row);
         }catch(error){sceneJobs.set(key,{status:'failed',error:error.message})}
         finally{sceneSubmitting.delete(key);if(slot.isConnected)updateSceneSlot(slot,message,owner)}
     };
+    button.onclick=()=>generate(!!shotId);
     button.prepend(icon('photo'));
     controls.append(mode,button);
+    if(shotId){
+        const change=element('button','换分镜生成','button scene-generate-new');
+        change.disabled=button.disabled;
+        change.onclick=()=>generate(false);
+        controls.append(change);
+    }
     slot.append(controls);
-    if(job?.status==='failed')slot.append(element('small',job.error||'生成失败，请重试。','scene-feedback'));
-    else if(waiting)slot.append(element('small',job.wait>0?'预计还需约 '+Math.ceil(job.wait/60)+' 分钟，期间可以继续聊天。':'期间可以继续聊天，也可以给其他回复配图。','scene-feedback'));
+    for(const task of job?.tasks || (job?[job]:[])){
+        const label=task.mode==='wai'?'WAI':'免费';
+        const status=task.status==='failed'?'失败 · '+(task.error||'请重试。'):task.status==='queued' && task.error?task.error:labels[task.status];
+        if(status)slot.append(element('small',label+' · '+status+(task.status==='waiting' && task.wait>0?' 预计 '+Math.ceil(task.wait/60)+' 分钟':''),'scene-feedback'));
+    }
 }
 
 async function pollSceneImages() {
@@ -178,6 +347,7 @@ const strokes = {
     fork:'M7 4v16m0-8c6 0 10-2 10-8m-3 3 3-3 3 3',
     state:'M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4',
     sound:'M3 9h4l5-4v14l-5-4H3zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14',
+    play:'M8 5.5 19 12 8 18.5Z', replay:'M4 10a8 8 0 1 1 1 7M4 4v6h6',
     video:'M3 6h12v12H3zm12 4 6-3v10l-6-3', download:'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
     search:'M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 5 6 6', close:'m6 6 12 12M18 6 6 18',
     history:'M3 10a9 9 0 1 1 2 8M3 4v6h6m3-4v6l4 2',
@@ -217,11 +387,35 @@ async function api(path, data, signal, method = data === undefined ? 'GET' : 'PO
     });
     if (!reply.ok) {
         const details = await reply.json().catch(() => ({}));
-        throw new Error(details.error || '连接电脑端失败。');
+        throw Object.assign(new Error(details.error || (reply.status===401 ? '登录已过期，请重新登录夜读。' : '夜读服务暂时没有响应，请在本页重试。')),{status:reply.status});
     }
     return reply;
 }
 const request = async (path, data) => (await api(path, data)).json();
+async function* utf8Chunks(body) {
+    const reader=body.getReader();
+    const decoder=new TextDecoder();
+    try {
+        for (;;) {
+            const {done,value}=await reader.read();
+            if (done) break;
+            yield decoder.decode(value,{stream:true});
+        }
+        yield decoder.decode();
+    } finally { reader.releaseLock(); }
+}
+let voiceLibrary;
+async function loadVoiceLibrary() {
+    const {createVoiceLibrary}=await import('./voice-library.mjs');
+    return voiceLibrary ??= createVoiceLibrary({api,feedback,stopSpeech,unlockAudio,getContext:()=>audioContext,
+        onChoiceSaved(id,position) {
+            if(branch?.id===id) { dialogueHistory.delete(position); refreshPlayButton(position); }
+        }});
+}
+async function showVoiceSettings(id,message) {
+    try { await (await loadVoiceLibrary()).show(id,message); }
+    catch { feedback('配音设置暂时无法载入。'); }
+}
 
 function sayStatus(text = '') {
     if ($('call').open) {
@@ -266,6 +460,115 @@ function image(url, className = '', attachment = false) {
     }
     node.src = url;
     return node;
+}
+
+function bookCoverUrl(card) {
+    return card?.coverArt?.url || card?.portrait || card?.gallery?.find(url => mediaType(url) === 'img');
+}
+
+function bookCover(card, className) {
+    const cover = card.coverArt;
+    const node = image(bookCoverUrl(card), className);
+    if (cover) node.style.objectPosition = cover.x + '% ' + cover.y + '%';
+    return node;
+}
+
+const visibleBanners = new Set();
+const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
+const bannerObserver = new IntersectionObserver(entries=>{
+    for (const {target,isIntersecting} of entries) {
+        if (isIntersecting && target.isConnected) visibleBanners.add(target);
+        else visibleBanners.delete(target);
+        target.sync();
+    }
+});
+customElements.define('nightread-motion',class extends HTMLElement {
+    connectedCallback() { bannerObserver.observe(this); }
+    disconnectedCallback() {
+        bannerObserver.unobserve(this);
+        visibleBanners.delete(this);
+        this.sync();
+    }
+    sync() {
+        const current=this.firstElementChild;
+        if (!visibleBanners.has(this) || document.hidden || motionPreference.matches) {
+            this.character?.dispose();
+            this.character=null;
+            if (current?.tagName==='VIDEO') {
+                current.pause();
+                current.removeAttribute('src');
+                current.load();
+                current.remove();
+            }
+            return;
+        }
+        if (this.dataset.still) {
+            if (!this.character) {
+                this.character=characterWallpaper(this,this.previousElementSibling,this.dataset.still,{keepFaceVisible:this.hasAttribute('data-auto-frame')});
+                this.character.setPlaying(true);
+            }
+            return;
+        }
+        if (current) return;
+        const video=document.createElement('video');
+        video.loop=true;
+        video.muted=true;
+        video.playsInline=true;
+        video.addEventListener('playing',()=>video.classList.add('playing'));
+        video.addEventListener('error',()=>video.classList.remove('playing'));
+        this.append(video);
+        video.src=this.dataset.src;
+        void video.play().catch(()=>{});
+    }
+});
+function refreshBannerMotion(){for(const banner of visibleBanners) banner.sync();}
+document.addEventListener('visibilitychange',refreshBannerMotion);
+motionPreference.addEventListener('change',refreshBannerMotion);
+
+function appendStoryCover(node,card,coverClass,isBanner=false) {
+    const still=bookCoverUrl(card);
+    if (!still || mediaType(still)!=='img') return;
+    const cover=bookCover(card,coverClass);
+    if (isBanner) {
+        cover.loading='lazy';
+        cover.classList.add('banner-art');
+    }
+    node.append(cover);
+    const scene=Object.entries(card.scenePosters || {}).find(([key,url])=>
+        url===still && mediaType(card.assets[key])==='video');
+    const motion=scene ? card.assets[scene[0]] : (!card.coverArt || still===card.portrait) && (card.openingMotion || card.motion);
+    if (!motion && card.touchReveal && [card.touchReveal,...(card.touchReveal.variants || [])]
+        .some(reveal=>reveal.base===still || reveal.layer===still)) return;
+    const player=document.createElement('nightread-motion');
+    player.className=isBanner ? 'banner-art' : coverClass;
+    player.setAttribute('aria-hidden','true');
+    if (motion && mediaType(motion)==='video') player.dataset.src=motion;
+    else player.dataset.still=still;
+    if (isBanner && !card.coverArt) player.dataset.autoFrame='';
+    if (!isBanner) cover.style.objectPosition='center';
+    player.style.objectPosition=cover.style.objectPosition;
+    node.append(player);
+}
+
+function storyBanner(node,card,title,meta,lastLine,coverClass) {
+    node.classList.add('story-banner');
+    appendStoryCover(node,card,coverClass,true);
+    const copy=element('span','','banner-copy');
+    copy.append(element('strong',title,'banner-title'));
+    if (meta) copy.append(element('small',meta,'banner-meta'));
+    if (lastLine) copy.append(element('small',lastLine,'banner-last'));
+    node.append(copy);
+}
+
+function storyStats(card,saves) {
+    const forks=saves.filter(row=>row.parent).length, mains=saves.length-forks;
+    const meta=[];
+    if (card?.title && card.title!==card.name) meta.push(card.name);
+    if (mains) meta.push(mains+' 条主线');
+    if (forks) meta.push(forks+' 个分支');
+    if (card?.imports?.length) meta.push(card.imports.length+' 份旧记录');
+    const latest=Math.max(0,...saves.map(row=>Number(new Date(row.lastActivity ?? row.created))||0));
+    return {meta:meta.join(' · '),last:latest?'上次阅读 · '+dateLabel(new Date(latest)):''};
 }
 
 function avatar(card, label, className = '') {
@@ -319,6 +622,31 @@ $('reader-photo').onchange = async event => {
 };
 
 const latestState = () => branch?.messages.findLast(message => message.state)?.state;
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+function syncWallpaper() {
+    const visible = !document.hidden && document.body.dataset.view === 'reading' && !reducedMotion.matches;
+    animatedCharacter?.setPlaying(visible);
+    const video = $('portrait').querySelector('video.ambient-video');
+    if (!video) return;
+    if (!visible) video.pause();
+    else if (video.paused) void video.play().catch(()=>{}); // The still stays visible until playback starts.
+}
+document.addEventListener('visibilitychange',syncWallpaper);
+reading.addEventListener('pointerdown',syncWallpaper,{passive:true});
+reducedMotion.addEventListener('change',drawPortrait);
+
+function viewBackground(on) {
+    document.body.classList.toggle('view-background',on);
+    const button=$('view-background');
+    button.setAttribute('aria-pressed',String(on));
+    button.title=on ? '返回剧情' : '查看完整背景';
+    button.setAttribute('aria-label',button.title);
+}
+$('view-background').onclick=()=>viewBackground(!document.body.classList.contains('view-background'));
+document.addEventListener('keydown',event=>{
+    if (event.key==='Escape' && document.body.classList.contains('view-background')) viewBackground(false);
+});
+
 function drawPortrait() {
     const assets = selectedCard?.assets || {};
     const state = latestState() || {};
@@ -326,25 +654,39 @@ function drawPortrait() {
     const variant = !modelSelectedScene && [state.动作, state.当前动作, state.着装, state.服装阶段, state.表情, state.当前表情]
         .map(key => typeof key === 'string' && Object.hasOwn(assets, key) ? assets[key] : null)
         .find(url => url && mediaType(url) !== 'audio');
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const latestScene = branch?.messages.findLast(row=>row.role==='assistant')?.galleryKey;
-    const openingMotion = (!latestScene && branch?.messages.length === 1 || latestScene === '主线开场') && selectedCard?.openingMotion;
-    const sceneVideo = mediaType(assets[latestScene]) === 'video' ? assets[latestScene] : openingMotion;
-    const portrait = selectedCard?.scenePosters
-        ? (!reduceMotion && sceneVideo ? sceneVideo : selectedCard.scenePosters[latestScene] || (mediaType(assets[latestScene]) === 'img' && assets[latestScene]) || selectedCard.portrait)
-        : (variant && (!reduceMotion || mediaType(variant) === 'img') ? variant : null)
-        || (!reduceMotion && selectedCard?.motion) || selectedCard?.portrait;
-    if (portrait !== activePortrait) {
+    const latestScene = branch?.messages.findLast(row=>row.role==='assistant' && assets[row.galleryKey])?.galleryKey;
+    const scene = variant || assets[latestScene];
+    const portrait = (mediaType(scene)==='img' && scene) || selectedCard?.scenePosters?.[latestScene] || selectedCard?.portrait || selectedCard?.face;
+    const sceneMotion = mediaType(scene)==='video' ? scene : null;
+    const defaultMotion = !scene || latestScene==='主线开场' ? selectedCard?.openingMotion || selectedCard?.motion : null;
+    const motion = reducedMotion.matches ? null : sceneMotion || defaultMotion || null;
+    const animateStill = Boolean(portrait && !motion && !reducedMotion.matches);
+    $('view-background').hidden=!(portrait || motion);
+    if ($('view-background').hidden && document.body.classList.contains('view-background')) viewBackground(false);
+    if (portrait !== activePortrait || motion !== activeMotion || animateStill !== Boolean(animatedCharacter)) {
         activePortrait = portrait;
-        const visual = portrait ? image(portrait,mediaType(portrait)==='img' ? 'ambient-still' : '') : null;
-        if (visual?.tagName === 'VIDEO' && selectedCard?.portrait) {
-            const fallback = selectedCard.scenePosters?.[latestScene] || selectedCard.portrait;
-            visual.poster = fallback;
-            visual.addEventListener('error', () => {
-                if (activePortrait === portrait) $('portrait').replaceChildren(image(fallback));
-            }, { once: true });
+        activeMotion = motion;
+        const stage = $('portrait');
+        animatedCharacter?.dispose();
+        animatedCharacter = null;
+        stage.querySelector('video.ambient-video')?.pause();
+        for (const visual of stage.querySelectorAll(':scope > .ambient-still,:scope > .ambient-video')) visual.remove();
+        const still=portrait ? image(portrait,'ambient-still') : null;
+        if (still) stage.append(still);
+        if (animateStill) {
+            animatedCharacter=characterWallpaper(stage,still,portrait);
+            syncWallpaper();
         }
-        $('portrait').replaceChildren(...(visual ? [visual] : []));
+        if (motion) {
+            const video = image(motion,'ambient-video');
+            video.autoplay = false;
+            video.addEventListener('playing',()=>video.classList.add('playing'));
+            for (const event of ['pause','error','emptied']) {
+                video.addEventListener(event,()=>video.classList.remove('playing'));
+            }
+            stage.append(video);
+            syncWallpaper();
+        }
     }
     const sources = Object.values(assets).filter(url => mediaType(url) === 'audio');
     $('music').hidden = !sources.length;
@@ -396,16 +738,20 @@ function playMusic(url) {
 function selectCard(card) {
     if (selectedCard?.id === card?.id) return;
     selectedCard = card;
+    $('touch-art-open').hidden = !card?.touchReveal;
     $('header-face').replaceChildren(...(card ? [avatar(card,card.name)] : []));
     input.placeholder = card ? '回复' + card.name + '…' : '回复…';
+    applyCardColor(card,h => document.documentElement.style.setProperty('--story-hue',String(Math.round(h))),()=>selectedCard===card);
+}
+
+function applyCardColor(card,applyTheme,isCurrent,source=card?.portrait) {
     const key = card?.id || '';
     const hue = Array.from(key).reduce((n,c)=>(n*31+c.codePointAt(0))>>>0,0)%360;
-    const applyTheme = h => document.documentElement.style.setProperty('--story-hue',String(Math.round(h)));
     applyTheme(hue);
-    if (card?.portrait) {
+    if (source) {
         const cover = new Image();
         cover.onload = () => {
-            if (selectedCard !== card) return;
+            if (!isCurrent()) return;
             const canvas = document.createElement('canvas');
             canvas.width = canvas.height = 16;
             const ctx = canvas.getContext('2d');
@@ -419,7 +765,7 @@ function selectCard(card) {
             }
             if (Math.hypot(x,y)>0) applyTheme((Math.atan2(y,x)*180/Math.PI+360)%360);
         };
-        cover.src=card.portrait;
+        cover.src=source;
     }
 
 }
@@ -460,10 +806,63 @@ function renderHeader() {
     drawPortrait();
 }
 
+const guestInks = ['teal','indigo','umber','moss','plum','slate'];
+const storyInks = new Map();
+
+function speakerInk(card, name) {
+    if (name === card?.name) return 'lead';
+    const key = 'nightread:speaker-inks:' + (card?.id || '');
+    if (!storyInks.has(key)) {
+        let saved = [];
+        try { saved = JSON.parse(localStorage.getItem(key)) || []; } catch {}
+        storyInks.set(key, new Map(Array.isArray(saved) ? saved.filter(pair =>
+            Array.isArray(pair) && typeof pair[0] === 'string' && guestInks.includes(pair[1])) : []));
+    }
+    const cast = storyInks.get(key);
+    if (!cast.has(name)) {
+        const hash = Array.from(name).reduce((n,c) => (n*31+c.codePointAt(0))>>>0,0);
+        const start = hash % guestInks.length;
+        const used = new Set(cast.values());
+        const ink = guestInks.slice(start).concat(guestInks.slice(0,start)).find(value=>!used.has(value)) || guestInks[start];
+        cast.set(name,ink);
+        try { localStorage.setItem(key,JSON.stringify([...cast])); } catch {}
+    }
+    return cast.get(name);
+}
+
+function renderProse(prose, message, card) {
+    const clean = text => card?.embeddedArt && text.includes('<img')
+        ? text.replace(/(?:<div\b[^>]*>\s*)?<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>(?:\s*<\/div>)?/gi,'').trim()
+        : text;
+    if (!message.segments?.length) {
+        prose.textContent = clean(message.text);
+        return;
+    }
+    if (!prose.firstElementChild?.classList.contains('prose-run')) prose.replaceChildren();
+    message.segments.forEach((segment,index) => {
+        let run = prose.children[index];
+        if (!run) {
+            run = element('span','','prose-run');
+            prose.append(run);
+        }
+        const speaker = segment.type==='dialogue' && segment.speaker || '';
+        if (speaker !== (run.title || '')) {
+            run.title = speaker;
+            if (speaker) run.dataset.ink = speakerInk(card,speaker);
+            else delete run.dataset.ink;
+        }
+        const value = (index ? '\n\n' : '') + clean(segment.text);
+        if (run.textContent !== value) run.textContent = value;
+    });
+    while (prose.children.length > message.segments.length) prose.lastElementChild.remove();
+}
+
 function messageNode(message, pending = false, previousState) {
     const article = element('article', '', message.role);
     const isUser = message.role === 'user';
     article.append(isUser ? readerAvatar() : avatar(selectedCard, selectedCard?.name, 'message-avatar'));
+    const bubble=element('div','','message-bubble');
+    article.append(bubble);
     const header = element('div', '', 'message-top');
     header.append(element('span', isUser ? '我' : selectedCard?.name || '角色'));
     if (!pending) {
@@ -485,13 +884,10 @@ function messageNode(message, pending = false, previousState) {
         });
         for (const name of ['pointerup', 'pointercancel', 'pointerleave']) article.addEventListener(name, clearHold);
     }
-    const prose = element('div', message.text, 'prose');
-    if (!isUser && selectedCard?.embeddedArt && message.text?.includes('<img')) {
-        // Only turn card-specific, locally cached image references into DOM nodes.
-        const tags = /(?:<div\b[^>]*>\s*)?<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>(?:\s*<\/div>)?/gi;
-        prose.textContent=message.text.replace(tags,'').trim();
-    }
-    article.append(header, prose);
+    const prose = element('div', '', 'prose');
+    if (isUser) prose.textContent = message.text;
+    else renderProse(prose,message,selectedCard);
+    bubble.append(header, prose);
     if (!pending && message.role === 'assistant') {
         if (message.state && (Object.keys(message.state).length || message.stateDiagnostics)) {
             const panel = element('details', '', 'turn-state');
@@ -504,15 +900,16 @@ function messageNode(message, pending = false, previousState) {
             panel.append(element('summary', heading), rows);
             if(message.stateDiagnostics?.initial && message.stateStatus==='carried')
                 panel.append(element('small',message.stateDiagnostics.initial+'；补全结果：'+message.stateDiagnostics.repair,'meter-note'));
-            article.append(panel);
+            bubble.append(panel);
         }
     }
-    for (const media of message.media || []) if(media.type!=='image') article.append(image('media/' + media.id, 'attachment', media.type === 'video'));
+    for (const media of message.media || []) if(media.type!=='image') bubble.append(image('media/' + media.id, 'attachment', media.type === 'video'));
     if(!pending && message.role==='assistant'){
         const slot=element('div','','scene-images');
         slot.dataset.scenePosition=message.position;
         updateSceneSlot(slot,message,branch.id);
-        article.append(slot);
+        bubble.append(slot);
+        if(hasDialogue(message)) article.append(dialogueControls(message));
     }
     return article;
 }
@@ -524,6 +921,8 @@ function renderBranch(scroll = true) {
         if (message.role==='assistant' && message.state) previous=message.state;
         return node;
     }));
+    const active=currentTurn();
+    if(active && active.position===branch.messages.length)$('messages').append(active.user,active.reply);
     renderHeader();
     if (scroll) jump();
 }
@@ -532,16 +931,27 @@ function remember() {
     try { localStorage.setItem('novel-branch', branch.id); } catch { /* Private browser mode. */ }
 }
 
-async function loadBranch(next) {
+async function loadBranch(next,version=navigationVersion) {
+    if(next.messages.length<(savedLengths.get(next.id)||0))next=await request('branch/'+next.id);
+    if (version!==navigationVersion) return;
     rememberReadingPosition();
     if (next.id !== branch?.id) {
+        viewBackground(false);
+        stopSpeech();
+        dialogueHistory.clear();
         rememberDraft();
         const key = 'nightread:draft:'+next.id;
         input.value = drafts.get(key) || '';
-        try { input.value = sessionStorage.getItem(key) ?? input.value; } catch {}
+        try {
+            // A duplicated tab can inherit sessionStorage. Only show its durable draft after claiming it.
+            const needsClaim=sessionStorage.getItem('nightread:draft-key:'+next.id) && !draftCopies.has(next.id);
+            input.value=needsClaim?'':sessionStorage.getItem(key) ?? input.value;
+        } catch {}
         resizeInput();
     }
     branch = next;
+    updateControls();
+    sayStatus(turnErrors.get(next.id)||'');
     inboxTime = 0;
     if (!library.branches.some(row => row.id === next.id)) {
         const {messages, ...save} = next;
@@ -556,6 +966,24 @@ async function loadBranch(next) {
         if (target) reading.scrollTop += target.getBoundingClientRect().top - reading.getBoundingClientRect().top - previousPosition.offset;
     }
     void pollSceneImages();
+    if (!currentTurn()) {
+        let pending=next.pendingTurn;
+        let recovered=false;
+        const records=await rememberedTurns(next);
+        if (version!==navigationVersion || branch?.id!==next.id || currentTurn()) return;
+        for (const record of records) {
+            if (next.messages[record.position]?.requestId===record.requestId) {
+                forgetTurn(next.id,record);
+            } else if (record.position===next.messages.length && (!pending || pending.requestId===record.requestId)) {
+                pending=record;
+            } else {
+                if (record.authored) { restoreTurnDraft(next.id,record.text); recovered=true; }
+                forgetTurn(next.id,record);
+            }
+        }
+        if (pending) void send(pending.text,pending);
+        if (recovered) sayStatus('这段对话已更新，未送达的消息已放回草稿。');
+    }
 }
 
 function option(label, note, action) {
@@ -566,8 +994,8 @@ function option(label, note, action) {
 }
 
 async function activate(operation, dialog) {
-    if (turn) { feedback('当前回复正在生成，请完成或停止后再打开另一段对话。'); return; }
     if (opening) return;
+    const version=++navigationVersion;
     if (dialog === $('shelf') && document.body.dataset.view === 'chat') inboxView.top = dialog.scrollTop;
     opening = true;
     dialog?.setAttribute('aria-busy', 'true');
@@ -575,7 +1003,9 @@ async function activate(operation, dialog) {
     sayStatus();
     try {
         const next = await operation();
-        await loadBranch(next);
+        if (version!==navigationVersion) return;
+        await loadBranch(next,version);
+        if (version!==navigationVersion) return;
         if (dialog === $('shelf')) {
             readingReturn = ['history','detail'].includes(document.body.dataset.view) ? document.body.dataset.view : 'chat';
             const backLabel = {history:'返回历史剧本',detail:'返回剧本详情',chat:'返回聊天库'}[readingReturn];
@@ -586,6 +1016,7 @@ async function activate(operation, dialog) {
         }
         dialog?.close();
     } catch (error) {
+        if (version!==navigationVersion) return;
         if (dialog === $('shelf') && dialog.open) {
             const errorMessage = element('p','这段对话暂时无法打开，请重试。','import-progress');
             errorMessage.setAttribute('role','alert');
@@ -618,15 +1049,15 @@ function rememberReadingPosition() {
     if (index >= 0) readingPositions.set(branch.id,{index,offset:rows[index].getBoundingClientRect().top-top});
 }
 function markPage(page) {
+    if (page!=='reading') viewBackground(false);
+    if(page!=='voices') voiceLibrary?.leavePage();
     if (page !== 'reading') rememberReadingPosition();
     document.body.dataset.view = page;
-    const wallpaper = $('portrait').querySelector('video');
-    if (wallpaper && page === 'reading') void wallpaper.play().catch(()=>{});
-    else wallpaper?.pause();
+    syncWallpaper();
     const url=new URL(location.href);
     if(page==='detail') url.searchParams.set('story',detailId);
     else url.searchParams.delete('story');
-    if(['books','history'].includes(page)) url.searchParams.set('page',page);
+    if(['books','history','voices'].includes(page)) url.searchParams.set('page',page);
     else url.searchParams.delete('page');
     const previous = history.state;
     const route = {page, story:page === 'detail' ? detailId : null, branch:page === 'reading' ? branch?.id : null, returnPage:readingReturn};
@@ -637,21 +1068,57 @@ function markPage(page) {
     }
     document.querySelector('.shell').inert = page !== 'reading';
     $('find-chats').hidden = page !== 'chat';
+    $('shelf').querySelector('.sheet > header').hidden = ['history','detail'].includes(page);
+    $('shelf').setAttribute('aria-label',({detail:'剧本详情',history:'历史剧本',books:'剧本库',chat:'聊天库',voices:'音色馆'})[page] || '夜读');
     for (const button of $('dock').children) button.setAttribute('aria-current',button.dataset.page===page?'page':'false');
 }
 function returnTo(page) {
     if (history.state?.hasParent) history.back();
     else void showShelf(page);
 }
+const staleReadingNotice='暂时无法同步，当前显示上次打开的记录。';
+let readingSync=0;
+async function syncVisibleReading() {
+    if (document.hidden || opening || !branch || currentTurn() || document.body.dataset.view!=='reading') return;
+    const id=branch.id, version=navigationVersion, sync=++readingSync;
+    const stillReading=()=>sync===readingSync && navigationVersion===version && !opening && branch?.id===id &&
+        document.body.dataset.view==='reading' && !currentTurn();
+    try {
+        const latest=await request('branch/'+id);
+        if (!stillReading()) return;
+        if (latest.messages.length>branch.messages.length || latest.pendingTurn) await loadBranch(latest,version);
+        else if (notice===staleReadingNotice) sayStatus();
+    } catch (error) {
+        if (!stillReading()) return;
+        if (error.status===404) { discardBranchDrafts([id]); leaveDeletedBranch(); }
+        else if (!notice) sayStatus(staleReadingNotice);
+    }
+}
+window.addEventListener('online',syncVisibleReading);
+document.addEventListener('visibilitychange',syncVisibleReading);
+window.addEventListener('pageshow',event=>{if(event.persisted) void syncVisibleReading();});
 window.addEventListener('popstate', async ({state}) => {
     if (!state?.nightread) return;
+    const version=++navigationVersion;
+    pendingPage=null;
     for (const dialog of document.querySelectorAll('dialog[open]:not(#shelf)')) dialog.close();
     if (state.page === 'reading' && state.branch) {
         try {
-            if (branch?.id !== state.branch) await loadBranch(await request('branch/'+state.branch));
+            const saved=await request('branch/'+state.branch);
+            if (version!==navigationVersion) return;
+            await loadBranch(saved,version);
+            if (version!==navigationVersion) return;
+            readingReturn=state.returnPage || 'chat';
             if ($('shelf').open) $('shelf').close();
             markPage('reading');
-        } catch { void showShelf('chat'); }
+        } catch (error) {
+            if (version!==navigationVersion) return;
+            if (error.status===404 && branch?.id===state.branch) { discardBranchDrafts([state.branch]); leaveDeletedBranch(); return; }
+            if (branch?.id!==state.branch) { void showShelf('chat'); return; }
+            if ($('shelf').open) $('shelf').close();
+            markPage('reading');
+            sayStatus(staleReadingNotice);
+        }
         return;
     }
     if (state.page === 'detail') detailId = state.story;
@@ -671,7 +1138,7 @@ $('shelf').onclose = () => {
 window.novelBack = () => {
     if ($('art-viewer').open) { $('art-viewer').close(); return true; }
     if ($('erase-confirm').open) { if (!$('erase-accept').disabled) $('erase-confirm').close(); return true; }
-    for (const id of ['rename-route','story-routes','call','actions','status']) {
+    for (const id of ['voices','rename-route','story-routes','call','actions','status']) {
         if ($(id).open) { $(id).close(); return true; }
     }
     if (opening) { feedback('正在打开，请稍候…'); return true; }
@@ -741,10 +1208,11 @@ function renderInbox(menu, entries) {
         const preview = (entry.preview || '').replace(/<[^>]*(?:>|$)/g,'').replace(/\*+/g,'').replace(/\s+/g,' ').trim();
         const row = element('button', '', 'inbox-row');
         row.type = 'button';
+        row.dataset.branch=entry.id;
         row.dataset.forked = String(forks.has(entry.card));
         row.dataset.search = [name, story?.title, preview].filter(Boolean).join(' ').replace(/\s+/g,' ').toLocaleLowerCase();
         row.onclick = () => {
-            if (turn && branch?.id === entry.id) {
+            if (currentTurn() && branch?.id === entry.id) {
                 readingReturn='chat';
                 $('library').setAttribute('aria-label','返回聊天库');
                 $('shelf').close();
@@ -752,18 +1220,10 @@ function renderInbox(menu, entries) {
             }
             void activate(() => request('branch/' + entry.id), $('shelf'));
         };
-        const copy = element('span', '', 'inbox-copy');
-        const line = element('span', '', 'inbox-line');
-        line.append(element('strong', story?.title || name));
         const saved = library.branches.find(b => b.id === entry.id);
         const date = new Date(saved?.lastActivity ?? saved?.created);
-        if (Number.isFinite(date.getTime())) {
-            const time = element('time', dateLabel(date), 'inbox-date');
-            time.dateTime = date.toISOString();
-            line.append(time);
-        }
-        copy.append(line, element('span',preview || '继续对话','inbox-preview'));
-        row.append(avatar(story,name,'inbox-cover'),copy);
+        const meta=[savedTitle(entry.title),Number.isFinite(date.getTime()) && dateLabel(date)].filter(Boolean).join(' · ');
+        storyBanner(row,story,story?.title || name,meta,preview || '继续对话','inbox-jacket');
         const lineWrap=element('div','','inbox-entry');
         lineWrap.append(row,removeButton('branch',entry.id,(story?.title || name)+' · '+savedTitle(entry.title)));
         list.append(lineWrap);
@@ -788,11 +1248,25 @@ function renderInbox(menu, entries) {
 
 async function showShelf(page='books') {
     if (opening) { pendingPage = page; return; }
+    const version=++navigationVersion;
+    stopSpeech();
     if ($('shelf').open && document.body.dataset.view === 'chat') inboxView.top = $('shelf').scrollTop;
     opening = true;
     $('shelf').setAttribute('aria-busy','true');
 
     try {
+        if(page==='voices') {
+            const menu=$('shelf-content');
+            menu.ondragover=menu.ondrop=null;
+            $('shelf').querySelector('h2').textContent='音色馆';
+            markPage(page);
+            const voices=await loadVoiceLibrary();
+            if (version!==navigationVersion) return;
+            voices.showPage(menu);
+            if(!$('shelf').open) $('shelf').show();
+            $('shelf').scrollTop=0;
+            return;
+        }
         const now = Date.now();
         const needCatalog = !library || now - catalogTime > 60000;
         const needInbox = page === 'chat' && (!inboxCache || now - inboxTime > 15000);
@@ -801,6 +1275,7 @@ async function showShelf(page='books') {
             needInbox ? request('inbox') : null,
             !needCatalog && (page === 'history' || needInbox) ? request('branches') : null,
         ]);
+        if (version!==navigationVersion) return;
         if (catalog) { library = catalog; catalogTime = now; }
         if (saves) library.branches = saves;
         if (inbox) { inboxCache = inbox; inboxTime = now; }
@@ -837,10 +1312,11 @@ async function showShelf(page='books') {
             [...menu.querySelectorAll('.book-card')].find(row=>row.dataset.id===id)?.focus({preventScroll:true});
         }
     } catch (error) {
+        if (version!==navigationVersion) return;
         const retry = option('重新加载', '', () => showShelf(page));
         retry.classList.add('discover');
         $('shelf-content').replaceChildren(element('p','暂时无法加载，请检查电脑端连接。','empty'),retry);
-        $('shelf').querySelector('h2').textContent = {chat:'聊天库',history:'历史剧本',books:'剧本库'}[page];
+        $('shelf').querySelector('h2').textContent = {chat:'聊天库',history:'历史剧本',books:'剧本库',voices:'音色馆'}[page];
         markPage(page);
         $('find-chats').hidden = true;
         if (!$('shelf').open) $('shelf').show();
@@ -863,7 +1339,7 @@ function renderLibrary(menu) {
     importButton.onclick=()=>chooser.click();
     const search = element('input','','book-search');
     search.type='search';
-    search.placeholder='搜索剧本或角色';
+    search.placeholder='搜索剧名、角色或标签';
     search.setAttribute('aria-label',search.placeholder);
     const progress = element('p','','import-progress');
     progress.setAttribute('role','status');
@@ -888,41 +1364,85 @@ function renderLibrary(menu) {
     searchLabel.append(icon('search'),search);
     browse.append(searchLabel,importButton,chooser);
     books.append(browse,progress);
+    const filters=element('details','','shelf-filters');
+    const filterTitle=element('summary','按标签筛选');
+    const reset=element('button','清除筛选','shelf-tag');
+    reset.type='button';
+    reset.onclick=()=>{selectedBookTags.clear(); search.oninput();};
+    filters.append(filterTitle);
+    const used=new Set(library.cards.flatMap(card=>card.tags || []));
+    const tagControls=new Map(),keywords=new Map();
+    for(const [category,group] of Object.entries(library.tagGroups || {})){
+        const row=element('div','','tag-category');
+        row.append(element('strong',category));
+        const chips=element('div','','tag-chips');
+        for(const [tag,aliases] of Object.entries(group)){
+            if(!used.has(tag)) continue;
+            keywords.set(tag,[tag,...aliases].join(' '));
+            const button=element('button',tag,'shelf-tag');
+            button.type='button';
+            button.onclick=()=>{
+                if(selectedBookTags.has(tag)) selectedBookTags.delete(tag);
+                else selectedBookTags.add(tag);
+                search.oninput();
+            };
+            chips.append(button);
+            tagControls.set(tag,button);
+        }
+        if(chips.childElementCount){row.append(chips); filters.append(row);}
+    }
+    for(const tag of selectedBookTags) if(!used.has(tag)) selectedBookTags.delete(tag);
+    const filterInfo=element('div','','filter-info');
+    const matches=element('span');
+    matches.setAttribute('role','status');
+    filterInfo.append(matches,reset);
+    if(tagControls.size) books.append(filters,filterInfo);
     const noResults=element('p','','empty');
     noResults.hidden=library.cards.length>0;
     noResults.textContent='剧本库还是空的，可以导入第一部剧本。';
     books.append(noResults);
     search.oninput=()=>{
         const query=search.value.trim().toLocaleLowerCase();
-        for(const item of books.querySelectorAll('.book-card'))
-            item.hidden=!item.textContent.toLocaleLowerCase().includes(query);
-        noResults.hidden=Boolean(books.querySelector('.book-card:not([hidden])'));
-        noResults.textContent=query?'没有找到相关剧本':'剧本库还是空的，可以导入第一部剧本。';
+        let count=0;
+        for(const item of books.querySelectorAll('.book-card')){
+            const tags=item.dataset.tags.split(' ');
+            item.hidden=![...selectedBookTags].every(tag=>tags.includes(tag)) || !item.dataset.search.includes(query);
+            if(!item.hidden) count++;
+        }
+        for(const [tag,button] of tagControls) button.setAttribute('aria-pressed',String(selectedBookTags.has(tag)));
+        const active=[...selectedBookTags];
+        filterTitle.textContent=active.length?'已选标签 · '+active.join('、'):'按标签筛选';
+        filterInfo.hidden=!active.length && !query;
+        matches.textContent='找到 '+count+' 部剧本';
+        reset.hidden=!active.length;
+        noResults.hidden=count>0;
+        noResults.textContent=query || active.length?'没有符合这些条件的剧本。':'剧本库还是空的，可以导入第一部剧本。';
     };
     for (const card of library.cards) {
         const label = card.title ? `${card.title} · ${card.name}` : card.name;
         const item = element('button','','book-card');
         item.type='button';
         item.dataset.id=card.id;
+        const tags=card.tags || [];
+        item.dataset.tags=tags.join(' ');
+        item.dataset.search=[card.title,card.name,...(card.aliases || []),card.description,card.background,
+            card.touchReveal && '触摸显露 触摸去衣 X-Ray',...tags.map(tag=>keywords.get(tag) || tag)].filter(Boolean).join(' ').toLocaleLowerCase();
         item.setAttribute('aria-label',label+' 剧本详情');
         item.onclick=()=>{
             bookReturn={query:search.value,top:$('shelf').scrollTop,id:card.id};
             if (opening) { detailId=card.id; pendingPage='detail'; return; }
             renderDetail(card);
         };
-        const cover = element('span','','book-cover');
-        cover.append(card.portrait && mediaType(card.portrait)==='img' ? image(card.portrait,'shelf-cover') : avatar(card,card.name));
-        const copy = element('span','','book-copy');
-        item.append(cover,copy);
-        copy.append(element('strong',card.title || card.name,'book-title'));
-        if (card.title && card.title!==card.name) copy.append(element('span',card.name,'book-character'));
+        const stats=storyStats(card,library.branches.filter(row=>row.card===card.id));
         const teaser=(card.description || card.background || '').trim().split('\n')[0];
-        if(teaser) copy.append(element('span',teaser,'book-preview'));
-        const read=element('span','查看剧本','book-link');
-        read.append(icon('enter'));copy.append(read);
+        storyBanner(item,card,card.title || card.name,stats.meta,stats.last || teaser,'shelf-cover');
+        const chips=element('span','','book-tags');
+        for(const tag of tags.slice(0,3)) chips.append(element('span',tag));
+        if(chips.childElementCount) item.querySelector('.banner-copy').append(chips);
         books.append(item);
 
     }
+    search.oninput();
 }
 
 function renderDetail(card) {
@@ -932,7 +1452,7 @@ function renderDetail(card) {
     menu.ondrop=menu.ondragover=null;
     $('shelf').querySelector('h2').textContent='剧本详情';
     const story=element('article','','story-detail');
-    const back=actionButton('剧本库','back','detail-back');
+    const back=actionButton('返回','back','detail-back compact-action');
     back.onclick=()=>returnTo('books');
     const heading=element('header','','detail-heading');
     heading.append(element('h1',card.title || card.name));
@@ -940,14 +1460,34 @@ function renderDetail(card) {
     if(card.title && card.title!==card.name) heading.append(element('p',card.name));
     const recent = library.branches.filter(row=>row.card===card.id)
         .sort((a,b)=>(b.lastActivity ?? b.created)-(a.lastActivity ?? a.created))[0];
-    const start=actionButton(recent ? '另起故事' : '开聊','chat','start-story');
-    let opening;
-    start.onclick=()=>newBranch(card,opening?.value==='' ? undefined : opening ? Number(opening.value) : undefined);
+    const start=actionButton(recent ? '从此开场另起故事' : '开始聊天','enter','start-story');
+    let selectedOpening;
+    start.onclick=()=>newBranch(card,selectedOpening);
     const nav=element('nav','','detail-nav');
-    nav.append(back,removeButton('story',card.id,card.title || card.name));
+    const remove=removeButton('story',card.id,card.title || card.name);
+    remove.classList.add('compact-action');
+    nav.append(back,remove);
     story.append(nav);
-    if(card.portrait) story.append(image(card.portrait,'detail-hero'));
-    story.append(heading);
+    const hero=element('div','','story-cover');
+    appendStoryCover(hero,card,'detail-hero');
+    hero.append(heading);
+    story.append(hero);
+    const detailTags=element('div','','tag-chips detail-tags');
+    for(const tag of card.tags || []){
+        const button=element('button',tag,'shelf-tag');
+        button.type='button';
+        button.setAttribute('aria-label','查看带有「'+tag+'」标签的剧本');
+        button.onclick=()=>{selectedBookTags.clear();selectedBookTags.add(tag);bookReturn=null;void showShelf('books');};
+        detailTags.append(button);
+    }
+    if(detailTags.childElementCount) story.append(detailTags);
+    if (card.touchReveal) {
+        const reveal=element('button','触摸显露','reveal-button');
+        reveal.type='button';
+        reveal.onclick=()=>showTouchArt(card);
+        story.append(reveal);
+    }
+    applyCardColor(card,h=>story.style.setProperty('--cover-hue',String(Math.round(h))),()=>story.isConnected,bookCoverUrl(card));
     const controls=element('div','','story-controls');
     if (recent) {
         const resume = actionButton('继续阅读','chat','resume-story');
@@ -955,17 +1495,24 @@ function renderDetail(card) {
         controls.append(resume);
     }
     controls.append(start);
-    if(card.openings?.length) {
-        opening=element('select');
-        opening.setAttribute('aria-label','选择开场');
-        opening.add(new Option('默认开场',''));
-        card.openings.forEach((label,i)=>opening.add(new Option(label,String(i))));
-        controls.append(opening);
-    }
-    story.append(controls);
     const section=(label,value)=>{
         if(value) story.append(element('h3',label),element('p',value,'detail-prose'));
     };
+    const desc=card.description?.trim(), bg=card.background?.trim();
+    if (desc && !bg?.includes(desc)) section(card.descriptionLabel || '故事简介',desc);
+    section('故事背景',bg);
+    section('你的角色',card.guide?.role);
+    section('你可以怎么开始',card.guide?.play);
+    section('故事主题',card.guide?.themes);
+    const openingArea=element('section','','detail-openings');
+    story.append(openingArea);
+    if (card.authorCopy) {
+        const original=element('details','','author-copy');
+        original.append(element('summary','查看作者资料'));
+        for (const value of new Set([card.authorCopy.description,card.authorCopy.background].filter(Boolean)))
+            original.append(element('p',value,'detail-prose'));
+        story.append(original);
+    }
     const gallery=element('div','','detail-gallery');
     for(const url of new Set([...(card.gallery || []),card.motion].filter(url=>url && url!==card.portrait))) {
         const media=image(url,'',mediaType(url)==='video');
@@ -1003,19 +1550,53 @@ function renderDetail(card) {
         }
         story.append(bar,gallery);
     }
-    section('故事背景',card.background);
-    section(card.descriptionLabel || '故事简介',card.description);
-    section('你的角色',card.guide?.role);
-    section('故事主题',card.guide?.themes);
-    section('剧情试读',card.guide?.excerpt);
-    const copies=element('details','','story-downloads');
-    const summary=element('summary','导出剧本');summary.prepend(icon('download'));copies.append(summary);
-    for(const [kind,label] of [['original','剧本原文'],['catalog','剧本简介']]){
-        const link=element('a',label);
-        link.href='api/card-copy/'+encodeURIComponent(card.id)+'/'+kind;
-        link.download='';copies.append(link);
+    const choices=card.openingChoices || [];
+    if (choices.length>1) {
+        const group=element('fieldset','','opening-list');
+        group.append(element('legend','选择故事开场'));
+        for (const [i,choice] of choices.entries()) {
+            const label=element('label','','opening-choice');
+            const radio=element('input');
+            radio.type='radio'; radio.name='story-opening'; radio.checked=i===0;
+            radio.onchange=()=>{if(radio.checked) selectedOpening=choice.index ?? undefined;};
+            const copy=element('span');
+            const sceneTitle=element('strong',choice.label);
+            if(!i) sceneTitle.append(element('em','默认','opening-default'));
+            copy.append(sceneTitle);
+            if(choice.preview && choice.preview!==choice.label) copy.append(element('small',choice.preview));
+            label.append(radio,copy); group.append(label);
+            if(i>=3 && choices.length>4) label.hidden=true;
+        }
+        if(choices.length>4){
+            const more=element('button','查看其余 '+(choices.length-3)+' 个开场','shelf-tag more-openings');
+            more.type='button';
+            more.onclick=()=>{
+                for(const label of group.querySelectorAll('.opening-choice[hidden]')) label.hidden=false;
+                more.remove();
+            };
+            group.append(more);
+        }
+        openingArea.append(group);
+    } else if (choices[0]) {
+        openingArea.append(element('h3','故事从这里开始'),element('strong',choices[0].label),element('p',choices[0].preview,'detail-prose'));
     }
-    story.append(copies);
+    openingArea.append(controls);
+    if(card.guide?.excerpt && card.guide.excerpt.trim()!==choices[0]?.preview) section('剧情试读',card.guide.excerpt);
+    // Give the detail its own opaque scroll surface, independent of the long book list.
+    let edge;
+    story.addEventListener('touchstart',e=>{
+        const t=e.touches[0];
+        edge=e.touches.length===1 && !e.target.closest('button,label,.detail-gallery,video') &&
+            (t.clientX<=32 || t.clientX>=innerWidth-32) ? {x:t.clientX,y:t.clientY}:null;
+    },{passive:true});
+    story.addEventListener('touchcancel',()=>{edge=null;});
+    story.addEventListener('touchend',e=>{
+        if (!edge) return;
+        const t=e.changedTouches[0],dx=t.clientX-edge.x,dy=t.clientY-edge.y;
+        const inward=edge.x<=32 ? dx : -dx;
+        edge=null;
+        if(inward>76 && Math.abs(dy)<inward*.4 && !document.querySelector('dialog[open]:not(#shelf)')) returnTo('books');
+    },{passive:true});
     menu.replaceChildren(story);
     $('shelf').scrollTop=0;
     requestAnimationFrame(()=>{if(heading.isConnected)heading.firstChild.focus({preventScroll:true});});
@@ -1040,6 +1621,14 @@ function removeButton(kind,id,label,oldTitle) {
             try {
                 const res=await fetch('api/'+kind+'/'+encodeURIComponent(id),{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:oldTitle})});
                 if(!res.ok && res.status!==404) throw new Error((await res.json()).error);
+                const removed=kind==='branch'?[id]:story?library.branches.filter(row=>row.card===id).map(row=>row.id):[];
+                if (removed.length) {
+                    discardBranchDrafts(removed);
+                    try {
+                        localStorage.setItem('nightread:discard-drafts',JSON.stringify(removed));
+                        localStorage.removeItem('nightread:discard-drafts');
+                    } catch {}
+                }
                 if(branch && (story ? branch.card===id : kind==='branch' && branch.id===id)) {
                     input.value=''; rememberDraft();
                     branch=null;selectCard(null);renderBranch();localStorage.removeItem('novel-branch');
@@ -1080,17 +1669,10 @@ function renderHistory(menu) {
         const name = story?.name || '角色';
         const saves = order.filter(row => row.card === id);
         const older = story?.imports || [];
-        const forks = saves.filter(row => row.parent).length;
-        const info = [];
-        if (story?.title && story.title !== name) info.push(name);
-        if (saves.length > forks) info.push((saves.length - forks) + ' 条主线');
-        if (forks) info.push(forks + ' 个分支');
-        if (older.length) info.push(older.length + ' 份旧记录');
         const group = element('details', '', 'story-history');
         const summary = element('summary');
-        const title = element('span', story?.title || name);
-        title.append(element('small',info.join(' · ')));
-        summary.append(avatar(story,name),title);
+        const stats=storyStats(story,saves);
+        storyBanner(summary,story,story?.title || name,stats.meta,stats.last,'recent-cover');
         group.append(summary);
         group.open = branch?.card === id;
         list.append(group);
@@ -1109,6 +1691,7 @@ function renderHistory(menu) {
             const button = option((saved.customTitle ? saved.title : savedTitle(saved.title)),when,() => activate(() => request('branch/' + saved.id),$('shelf')));
             button.setAttribute('aria-label',[(saved.customTitle ? saved.title : savedTitle(saved.title)),name,when].filter(Boolean).join(' · '));
             button.style.setProperty('--depth', Math.min(depth,4));
+            button.dataset.branch=saved.id;
             if (saved.id === branch?.id) button.setAttribute('aria-current','true');
             const line=element('div','','saved-line');
             line.append(button,removeButton('branch',saved.id,name+' · '+(saved.customTitle ? saved.title : savedTitle(saved.title))+' '+when));
@@ -1189,9 +1772,9 @@ function messageActions(message) {
         $('actions').close();
         showState(message.state);
     }));
-    if (message.dialogue) slot.append(option('朗读角色对白', '', () => {
+    if (hasDialogue(message)) slot.append(option('朗读角色对白', '', () => {
         $('actions').close();
-        void readDialogue(message);
+        toggleDialogue(message);
     }));
     if (library.capabilities.image && message.role === 'assistant') slot.append(option('生成剧情配图', '', () => createMedia('image', message)));
     if (library.capabilities.video && message.media.some(item => item.type === 'image')) {
@@ -1220,26 +1803,220 @@ async function createMedia(kind, message) {
 }
 
 function updateControls() {
+    const turn=currentTurn();
     $('send').hidden = Boolean(turn);
     $('stop').hidden = !turn;
     $('dictate').disabled = Boolean(turn);
     $('listen').disabled = Boolean(turn);
 }
 
-async function send(text) {
-    if (!text.trim() || !branch || turn || opening) return;
-    const abort = new AbortController();
-    turn = abort;
-    if (input.value === text) {
+function restoreTurnDraft(owner,text) {
+    const key='nightread:draft:'+owner;
+    const visible=branch?.id===owner;
+    let draft=visible?input.value:drafts.get(key);
+    if (!visible && draft===undefined) { try { draft=sessionStorage.getItem(key); } catch {} }
+    const restored=draft && draft!==text ? text+'\n'+draft : text;
+    drafts.set(key,restored);
+    try { sessionStorage.setItem(key,restored); } catch {}
+    saveDraftCopy(owner,restored);
+    if (visible) { input.value=restored; resizeInput(); }
+}
+function randomRequestId() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function windowStillOpen(url) {
+    if (url===recoveryWindow) return true;
+    if (!url?.startsWith('blob:'+location.origin+'/')) return false;
+    try { return (await fetch(url)).ok; } catch { return false; }
+}
+// Serialize the compare-and-claim step even on plain LAN HTTP, where Web Locks can be unavailable.
+async function claimRecoveryRecords(apply) {
+    recoveryDatabase ??= new Promise((resolve,reject)=>{
+        const open=indexedDB.open('nightread-window-recovery',1);
+        open.onupgradeneeded=()=>open.result.createObjectStore('claims');
+        open.onsuccess=()=>resolve(open.result);
+        open.onerror=()=>reject(open.error);
+    });
+    const db=await recoveryDatabase;
+    await new Promise((resolve,reject)=>{
+        const tx=db.transaction('claims','readwrite');
+        tx.objectStore('claims').get('window').onsuccess=apply;
+        tx.oncomplete=resolve;
+        tx.onabort=()=>reject(tx.error);
+    });
+}
+async function rememberedTurns(next) {
+    const key='nightread:turn:'+next.id;
+    const draftPrefix='nightread:recovered:'+next.id+':';
+    const draftPointer='nightread:draft-key:'+next.id;
+    const records=new Map();
+    try {
+        const own=JSON.parse(sessionStorage.getItem(key));
+        const preferred=sessionStorage.getItem(draftPointer);
+        const candidates=[];
+        for (const item of Object.keys(localStorage)) {
+            const draft=item.startsWith(draftPrefix);
+            if (!draft && item!==key && !item.startsWith(key+':')) continue;
+            const raw=localStorage.getItem(item);
+            const record=JSON.parse(raw);
+            if (draft && record && typeof record.text==='string') {
+                if (!draftCopies.has(next.id) && (item===preferred || (!preferred && !input.value))) candidates.push({item,raw,record,draft});
+                continue;
+            }
+            if (!record || typeof record.text!=='string' || !record.requestId) continue;
+            if (record.window || item===key || record.released || record.position<next.messages.length || own?.requestId===record.requestId) {
+                candidates.push({item,raw,record,draft});
+            }
+        }
+        const live=new Set();
+        await Promise.all([...new Set(candidates.map(c=>c.record.window).filter(Boolean))].map(async url=>{
+            if (url!==recoveryWindow && await windowStillOpen(url)) live.add(url);
+        }));
+        if (candidates.length) await claimRecoveryRecords(()=>{
+            if (branch?.id!==next.id || currentTurn()) return;
+            for (const {item,raw,record,draft} of candidates) {
+                if (localStorage.getItem(item)!==raw || live.has(record.window)) continue;
+                if (draft) {
+                    if (draftCopies.has(next.id) || (input.value && item!==preferred)) continue;
+                    draftCopies.set(next.id,item);
+                    sessionStorage.setItem(draftPointer,item);
+                    input.value=record.text;
+                    rememberDraft(); resizeInput();
+                } else {
+                    const authored=item!==key || next.pendingTurn?.requestId!==record.requestId;
+                    records.set(record.requestId,{...record,authored,window:recoveryWindow});
+                    localStorage.setItem(item,JSON.stringify({...record,window:recoveryWindow}));
+                }
+            }
+        });
+        if (own && !records.has(own.requestId) && (!own.authored || !candidates.some(c=>c.record.requestId===own.requestId)))
+            records.set(own.requestId,own);
+    } catch { /* Storage is optional in private browsing. */ }
+    return records.values();
+}
+function forgetTurn(owner,record) {
+    const key='nightread:turn:'+owner;
+    try {
+        if (JSON.parse(sessionStorage.getItem(key))?.requestId===record.requestId) sessionStorage.removeItem(key);
+        if (record.authored) localStorage.removeItem(key+':'+record.requestId);
+        if (JSON.parse(localStorage.getItem(key))?.requestId===record.requestId) localStorage.removeItem(key);
+    } catch { /* The server also tracks accepted turns. */ }
+}
+function transientTurnError(error) {
+    return error instanceof TypeError || ['NetworkError','AbortError','TimeoutError'].includes(error.name)
+        || [408,502,503,504].includes(error.status);
+}
+const waitForRetry=delay=>new Promise(resolve=>setTimeout(resolve,delay));
+function rememberTurn(turn,released=false) {
+    const {owner,requestId,text,position,stopping,authored}=turn;
+    if (!authored && !stopping) return;
+    const key='nightread:turn:'+owner;
+    const value=JSON.stringify({requestId,text,position,stopping,authored,released,window:recoveryWindow});
+    try {
+        sessionStorage.setItem(key,value);
+        if (authored) localStorage.setItem(key+':'+requestId,value);
+    } catch { /* Private mode. */ }
+}
+async function stopTurn(turn) {
+    if (!turn || turn.stopPending) return;
+    turn.stopping=true;
+    turn.stopPending=true;
+    const stopKey='nightread:stop:'+turn.owner+':'+turn.requestId;
+    try { localStorage.setItem(stopKey,'1'); } catch {}
+    rememberTurn(turn);
+    let delay=500;
+    try {
+        while (turns.get(turn.owner)===turn) {
+            try {
+                const controller=new AbortController();
+                const timeout=setTimeout(()=>controller.abort(),8000);
+                try { await api('turn-stop/'+turn.owner,{requestId:turn.requestId},controller.signal); }
+                finally { clearTimeout(timeout); }
+                try { localStorage.removeItem(stopKey); } catch {}
+                return;
+            } catch (error) {
+                if (turns.get(turn.owner)!==turn) return;
+                if (!transientTurnError(error)) {
+                    turn.stopping=false;
+                    try { localStorage.removeItem(stopKey); } catch {}
+                    rememberTurn(turn);
+                    if (currentTurn()===turn) sayStatus(error.message);
+                    return;
+                }
+                if (currentTurn()===turn) sayStatus('停止请求暂未送达，正在重试…');
+                await waitForRetry(delay);
+                delay=Math.min(5000,delay*2);
+            }
+        }
+    } finally { turn.stopPending=false; }
+}
+window.addEventListener('storage',({key,newValue})=>{
+    if (newValue!=='1' || !key?.startsWith('nightread:stop:')) return;
+    const [, ,owner,requestId]=key.split(':');
+    const turn=turns.get(owner);
+    if (turn?.requestId!==requestId) return;
+    // The requesting window normally gets an acknowledgement first. Take over if it left.
+    setTimeout(()=>{
+        if (turns.get(owner)===turn && localStorage.getItem(key)==='1') void stopTurn(turn);
+    },2500);
+});
+async function* turnEvents(turn,payload) {
+    let delay=500;
+    let gatewayFailures=0;
+    const reconnectNotice='连接中断，正在接回本轮回复…';
+    if (turn.stopping) await stopTurn(turn);
+    for (;;) {
+        try {
+            const response=await api('turn/'+turn.owner,payload);
+            if (currentTurn()===turn && ($('call').open ? $('call-status').textContent : notice)===reconnectNotice) sayStatus();
+            gatewayFailures=0;
+            let pending='';
+            for await (const chunk of utf8Chunks(response.body)) {
+                pending+=chunk;
+                let index;
+                while ((index=pending.indexOf('\n'))!==-1) {
+                    const line=pending.slice(0,index);
+                    pending=pending.slice(index+1);
+                    if (!line) continue;
+                    const event=JSON.parse(line);
+                    yield event;
+                    if (event.done || event.error) return;
+                }
+            }
+        } catch (error) {
+            if (!transientTurnError(error) || (error.status && ++gatewayFailures>4)) throw error;
+        }
+        if (currentTurn()===turn) sayStatus(reconnectNotice);
+        await waitForRetry(delay);
+        delay=Math.min(5000,delay*2);
+    }
+}
+async function send(text,resume=null) {
+    if (!text.trim() || !branch || currentTurn() || (opening && !resume)) return;
+    if (text.length>4000) { sayStatus('草稿超过 4000 字，请分段发送。'); return; }
+    const origin=branch;
+    const storyCard=selectedCard;
+    const owner=origin.id;
+    const callAtSend=$('call').open ? callSession : null;
+    let resumeBrowserCall=false;
+    const position=origin.messages.length;
+    const visible=()=>branch?.id===owner;
+    turnErrors.delete(owner);
+    if (!resume && input.value === text) {
         input.value = '';
         rememberDraft();
         resizeInput();
     }
-    updateControls();
     sayStatus();
     const target = $('messages');
     const user = messageNode({ role: 'user', text }, true);
     const reply = messageNode({ role: 'assistant', text: '…' }, true);
+    const requestId=resume?.requestId || randomRequestId();
+    const turn={owner,requestId,user,reply,position,text,stopping:!!resume?.stopping,authored:!resume || !!resume.authored};
+    if (resume) { try { turn.stopping ||= localStorage.getItem('nightread:stop:'+owner+':'+requestId)==='1'; } catch {} }
+    turns.set(owner,turn);
+    rememberTurn(turn);
+    updateControls();
     target.append(user, reply);
     const prose = reply.querySelector('.prose');
     const waiting = element('span','','typing-indicator');
@@ -1251,72 +2028,88 @@ async function send(text) {
     waiting.append(dots,element('span',phrases[Math.floor(branch.messages.length/2)%phrases.length],'typing-copy'));
     prose.replaceChildren(waiting);
     jump();
+    let otherTurn;
     try {
-        const position = branch.messages.length;
-        const response = await api('turn/' + branch.id, { text, position, resultMode:'append' }, abort.signal);
-        const frames = response.body.pipeThrough(new TextDecoderStream());
-        let pending = '';
         let complete;
-        receive: for await (const chunk of frames) {
-            const lines = (pending + chunk).split('\n');
-            pending = lines.pop();
-            for (const line of lines) {
-                if (!line) continue;
-                const event = JSON.parse(line);
-                if (event.error) throw new Error(event.error);
-                if (event.status && !/正在(?:续写|生成|思考)/.test(event.status)) sayStatus(event.status);
-                if (typeof event.text === 'string' && event.text.length) {
-                    const follow = nearBottom();
-                    prose.textContent = event.text;
-                    if (follow) jump();
-                }
-                if (event.done) {
-                    complete = event;
-                    break receive;
-                }
+        for await (const event of turnEvents(turn,{requestId,text,position,resultMode:'append',speakerSegments:true})) {
+            if (event.error) throw new Error(event.error);
+            if (visible() && event.status && !/正在(?:续写|生成|思考)/.test(event.status)) sayStatus(event.status);
+            if (event.segments?.length || (typeof event.text === 'string' && event.text.length)) {
+                const follow = nearBottom();
+                renderProse(prose,event,storyCard);
+                if (visible() && follow) jump();
+            }
+            if (event.done) {
+                complete = event;
+                break;
             }
         }
         if (!complete) throw new Error('连接中断，请重试。');
+        try { localStorage.removeItem('nightread:stop:'+owner+':'+requestId); } catch {}
+        inboxTime=0;
+        savedLengths.set(owner,complete.fromPosition===undefined?complete.done.messages.length:complete.fromPosition+complete.done.messages.length);
+        if(!visible())return;
         const follow = nearBottom();
         if (complete.fromPosition === position && complete.done.messages.length === 2) {
             const [sent, received] = complete.done.messages;
-            branch = {...complete.done, messages:branch.messages.concat(sent, received)};
+            branch = {...complete.done, messages:branch.messages.slice(0,position).concat(sent, received)};
             user.replaceWith(messageNode(sent));
             reply.replaceWith(messageNode(received));
             renderHeader();
             if (follow) jump();
         } else {
-            branch = complete.fromPosition === undefined ? complete.done : await request('branch/' + branch.id);
+            const latest=complete.fromPosition===undefined?complete.done:await request('branch/'+owner);
+            if(!visible())return;
+            branch=latest;
             renderBranch(follow);
         }
         inboxTime = 0;
         sayStatus();
-        if ($('call').open) {
+        if ($('call').open && callSession===callAtSend) {
             const last = branch.messages.at(-1);
-            if (nativePhone) location.href = 'nightread-call://reply?text=' + encodeURIComponent(last.dialogue || last.text);
-            else await readDialogue(last);
+            if (nativePhone && !library.capabilities.speech) {
+                location.href='nightread-call://reply?text='+encodeURIComponent(last.dialogue || '');
+            } else {
+                const played=!hasDialogue(last) || await readDialogue(last);
+                if ($('call').open && callSession===callAtSend && visible()) {
+                    if (played && nativePhone) location.href='nightread-call://reply?text=';
+                    else if (played) resumeBrowserCall=true;
+                    else if(nativePhone) $('listen').hidden=false;
+                }
+            }
         }
     } catch (error) {
         user.remove();
         reply.remove();
         let saved = false;
+        let conflict=false;
         try {
-            const latest = await request('branch/' + branch.id);
-            if (latest.messages.length > branch.messages.length) {
-                branch = latest;
-                saved = true;
-                renderBranch();
+            const latest = await request('branch/' + owner);
+            saved=latest.messages[position]?.requestId===requestId;
+            otherTurn=latest.pendingTurn?.requestId!==requestId ? latest.pendingTurn : null;
+            conflict=error.status===409 && !saved && (latest.messages.length>position || !!otherTurn);
+            if (latest.messages.length > position) {
+                savedLengths.set(owner,latest.messages.length);
+                if(visible()){branch=latest;renderBranch()}
             }
         } catch { /* Keep the draft and branch visible if reconnection fails. */ }
-        if (!saved && !input.value) {
-            input.value = text;
-            resizeInput();
+        const reason=conflict?'另一窗口已更新这段对话。你的消息已放回草稿。':error.message;
+        if (!saved && turn.authored) {
+            restoreTurnDraft(owner,text);
+            if (!visible()) turnErrors.set(owner,reason);
         }
-        sayStatus(error.name === 'AbortError' ? '已停止续写。' : error.message);
+        if (!visible()) return;
+        sayStatus(saved?'':reason);
         if ($('call').open && nativePhone) $('call').close();
     } finally {
-        turn = null;
+        forgetTurn(owner,turn);
+        turns.delete(owner);
         updateControls();
+        if (otherTurn && visible() && otherTurn.position===branch.messages.length) {
+            void send(otherTurn.text,otherTurn);
+            sayStatus('正在接收另一窗口的回复。你的消息已放回草稿。');
+        }
+        if(resumeBrowserCall && $('call').open && callSession===callAtSend && visible()) startListening(true);
     }
 }
 
@@ -1325,48 +2118,149 @@ function resizeInput() {
     input.style.height = Math.min(input.scrollHeight + 2, window.innerHeight * 0.2) + 'px';
 }
 
-function stopSpeech() {
-    speechVersion++;
-    window.speechSynthesis?.cancel();
-    if (speech) {
-        speech.pause();
-        URL.revokeObjectURL(speech.src);
-        speech = null;
-    }
+function hasDialogue(message) {
+    if(message?.role!=='assistant') return false;
+    if(message.segments?.some(s=>s.type!=='unmarked'))
+        return message.segments.some(s=>s.type==='dialogue' && s.text?.trim());
+    return Boolean(message.dialogue?.trim() || /【\s*对白\s*[：:][^】]+\s*】/.test(message.text || ''));
 }
-
-async function readDialogue(message) {
-    if (!message?.dialogue) {
-        sayStatus('本轮没有需要朗读的角色对白。');
-        return;
+function dialogueControls(message) {
+    const controls=element('div','','dialogue-controls');
+    const play=element('button','','dialogue-play');
+    play.type='button';
+    play.dataset.position=message.position;
+    play.onclick=()=>toggleDialogue(message);
+    controls.append(play);
+    updatePlayButton(play);
+    if(library.speechPlaylist) {
+        const settings=actionButton('音色','state','dialogue-settings');
+        settings.setAttribute('aria-label','设置本条配音');
+        settings.onclick=()=>void showVoiceSettings(branch.id,message);
+        controls.append(settings);
     }
+    return controls;
+}
+const playLabels={
+    idle:['听对白','播放角色对白'], loading:['准备中','取消准备对白'],
+    playing:['停止播放','停止播放'], finished:['再听一次','重新播放角色对白'], error:['重新播放','重试播放角色对白'],
+};
+function updatePlayButton(button) {
+    const position=Number(button.dataset.position);
+    const active=speech?.branch===branch?.id && speech?.position===position;
+    const state=active?speech:dialogueHistory.get(position);
+    const phase=state?.phase || 'idle';
+    const [caption,action]=playLabels[phase];
+    const mark=element('span','','dialogue-mark');
+    mark.setAttribute('aria-hidden','true');
+    if(phase==='playing') mark.append(...Array.from({length:4},()=>element('i')));
+    else if(phase!=='loading') mark.append(icon(phase==='idle'?'play':'replay'));
+    let detail='';
+    if(active && state.count>1) detail=(state.part+1)+'/'+state.count;
+    else if(state?.duration>0 && phase==='finished') {
+        const seconds=Math.max(1,Math.round(state.duration));
+        detail=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+    }
+    button.dataset.state=phase;
+    button.setAttribute('aria-label',action);
+    button.setAttribute('aria-pressed',String(active));
+    button.title=action;
+    button.replaceChildren(mark,element('span',caption,'dialogue-caption'),element('small',detail,'dialogue-detail'));
+}
+function refreshPlayButton(position) {
+    const button=$('messages').querySelector('.dialogue-play[data-position="'+position+'"]');
+    if(button) updatePlayButton(button);
+}
+function speechPhase(current,phase) {
+    if(speech!==current) return;
+    current.phase=phase;
+    refreshPlayButton(current.position);
+    if($('call').open) sayStatus(phase==='loading'?'正在准备角色对白…':'正在播放角色对白');
+}
+function stopSpeech() {
+    if(!speech) return;
+    const current=speech;
+    speech=null;
+    current.abort.abort();
+    current.stop?.();
+    refreshPlayButton(current.position);
+}
+function unlockAudio() {
+    const Context=window.AudioContext || window.webkitAudioContext;
+    if(!Context) throw new Error('当前浏览器无法播放配音。');
+    audioContext ??= new Context();
+    return audioContext.resume();
+}
+function toggleDialogue(message) {
+    if(speech?.branch===branch.id && speech.position===message.position) {
+        stopSpeech();
+    } else void readDialogue(message);
+}
+async function readDialogue(message) {
     stopSpeech();
-    const version = speechVersion;
+    const current={branch:branch.id,position:message.position,abort:new AbortController(),part:0,count:0,duration:0};
+    speech=current;
+    speechPhase(current,'loading');
+    const signal=current.abort.signal;
     try {
-        if (library.capabilities.speech) {
-            const response = await api('speech/' + branch.id, { position: message.position });
-            const blob = await response.blob();
-            if (speechVersion !== version) return;
-            const voice = new Audio(URL.createObjectURL(blob));
-            speech = voice;
-            voice.onended = () => {
-                if (speech === voice) stopSpeech();
-            };
-            await voice.play();
-        } else if (window.speechSynthesis) {
-            const voice = new SpeechSynthesisUtterance(message.dialogue);
-            voice.lang = 'zh-CN';
-            window.speechSynthesis.speak(voice);
-        } else {
-            sayStatus('当前浏览器没有可用的中文语音。');
+        if(library.capabilities.speech) {
+            await unlockAudio();
+            signal.throwIfAborted();
+            const endpoint='speech/'+current.branch;
+            const position=current.position;
+            const playlist=library.speechPlaylist;
+            const plan=playlist ? await (await api(endpoint,{position,playlist:true},signal)).json() : {parts:1};
+            current.count=plan.parts;
+            for(let part=0;part<current.count;part++) {
+                current.part=part;
+                speechPhase(current,'loading');
+                const response=await api(endpoint,playlist?{position,part,selection:plan.selection}:{position},signal);
+                const buffer=await audioContext.decodeAudioData(await response.arrayBuffer());
+                signal.throwIfAborted();
+                const source=audioContext.createBufferSource();
+                source.buffer=buffer;
+                source.connect(audioContext.destination);
+                await new Promise(resolve=>{
+                    source.onended=resolve;
+                    current.stop=()=>{source.stop();resolve();};
+                    source.start();
+                    speechPhase(current,'playing');
+                });
+                source.disconnect();
+                current.stop=null;
+                signal.throwIfAborted();
+                current.duration+=buffer.duration;
+            }
+        } else if (window.speechSynthesis && message.dialogue) {
+            await new Promise((resolve,reject)=>{
+                const voice=new SpeechSynthesisUtterance(message.dialogue);
+                voice.lang='zh-CN';
+                voice.onstart=()=>speechPhase(current,'playing');
+                voice.onend=resolve;
+                voice.onerror=()=>reject(new Error('无法播放设备语音。'));
+                current.stop=()=>{window.speechSynthesis.cancel();resolve();};
+                window.speechSynthesis.speak(voice);
+            });
+        } else throw new Error('当前没有可用的中文语音。');
+        if(speech===current) {
+            dialogueHistory.set(current.position,{phase:'finished',duration:current.duration});
+            if($('call').open) sayStatus();
         }
-    } catch (error) {
-        if (version === speechVersion) sayStatus(error.message || '无法播放语音。');
+        return !signal.aborted;
+    } catch(error) {
+        if(!signal.aborted && speech===current) {
+            dialogueHistory.set(current.position,{phase:'error'});
+            const reason=error.message || '无法播放语音。';
+            if($('call').open) sayStatus(reason);
+            else feedback(reason);
+        }
+        return false;
+    } finally {
+        if(speech===current) { speech=null; refreshPlayButton(current.position); }
     }
 }
 
 function startListening(call = false) {
-    if (turn) return;
+    if (currentTurn()) return;
     if (recognition) {
         recognition.stop();
         return;
@@ -1548,8 +2442,12 @@ $('route-form').onsubmit = async event => {
     finally { save.disabled=false; }
 };
 $('begin').onclick = () => selectedCard ? newBranch(selectedCard) : void showShelf();
+$('touch-art-open').onclick=()=>{if(selectedCard?.touchReveal) showTouchArt(selectedCard);};
 $('inspect').onclick = () => showState(latestState());
 $('phone').onclick = () => {
+    callSession++;
+    stopSpeech();
+    if(library?.capabilities.speech) void unlockAudio().catch(()=>{});
     $('call-name').textContent = selectedCard?.name || '角色';
     $('call-face').replaceChildren(avatar(selectedCard,selectedCard?.name));
     open($('call'));
@@ -1560,6 +2458,7 @@ $('phone').onclick = () => {
     } else startListening(true);
 };
 $('call').onclose = () => {
+    callSession++;
     if (nativePhone) location.href = 'nightread-call://end';
     const previous = recognition;
     recognition = null;
@@ -1567,8 +2466,13 @@ $('call').onclose = () => {
     stopSpeech();
     $('listen').textContent = '开始说话';
 };
-$('listen').onclick = () => startListening(true);
-$('stop').onclick = () => turn?.abort();
+$('listen').onclick = () => {
+    if (nativePhone) {
+        $('listen').hidden=true;
+        location.href='nightread-call://reply?text=';
+    } else startListening(true);
+};
+$('stop').onclick = () => void stopTurn(currentTurn());
 $('music').onclick = () => {
     musicEnabled = !musicEnabled;
     $('music').setAttribute('aria-pressed', String(musicEnabled));
@@ -1599,6 +2503,7 @@ $('dictate').onclick = () => {
     held = false;
 };
 input.addEventListener('input', resizeInput);
+input.addEventListener('input',rememberDraft);
 composer.addEventListener('submit', event => {
     event.preventDefault();
     void send(input.value);
@@ -1614,11 +2519,19 @@ if (savedPage?.nightread && savedPage.page === 'reading' && savedPage.branch) {
         readingReturn = savedPage.returnPage || 'chat';
         detailId = saved.card;
         await loadBranch(saved); markPage('reading');
-    } catch {
-        history.replaceState(null,'',location.href);
-        await showShelf('chat');
+    } catch (error) {
+        if (transientTurnError(error)) {
+            $('shelf').querySelector('h2').textContent='这段对话暂时无法打开';
+            $('shelf-content').replaceChildren(option('重新打开这段对话','',()=>location.reload()),option('返回聊天库','',()=>showShelf('chat')));
+            document.body.dataset.view='chat';
+            document.querySelector('.shell').inert=true;
+            if (!$('shelf').open) $('shelf').show();
+        } else {
+            history.replaceState(null,'',location.href);
+            await showShelf('chat');
+        }
     }
 } else {
-    await showShelf(detailId ? 'detail' : ['history','books'].includes(initialRoute.get('page')) ? initialRoute.get('page') : 'chat');
+    await showShelf(detailId ? 'detail' : ['history','books','voices'].includes(initialRoute.get('page')) ? initialRoute.get('page') : 'chat');
 }
 if (window.isSecureContext && navigator.serviceWorker) void navigator.serviceWorker.register('sw.js').catch(() => {});

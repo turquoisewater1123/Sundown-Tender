@@ -142,12 +142,14 @@ export function createRemoval({packsRoot,data,tavern,art,catalogs}) {
             }
             await database.collection('story_memory').deleteMany({_id:{$in:[...memories]}},opts);
             await jobs.deleteMany(filter,opts);
+            await database.collection('dialogue_audio').deleteMany(filter,opts);
             await media.deleteMany(filter,opts);
             await messages.deleteMany(filter,opts);
             await branches.deleteMany({_id:{$in:ids}},opts);
             if(kind==='branch') await branches.updateMany({parent:target},{$set:{parent:null,fork_at:null}},opts);
             let hashes=[],fields=[];
             if(card) {
+                await database.collection('dialogue_casts').deleteMany({$or:[{_id:card},{'_id.card':card}]},opts);
                 const cards=database.collection('cards');
                 const original=await cards.findOne({_id:card},opts);
                 await cards.deleteOne({_id:card},opts);

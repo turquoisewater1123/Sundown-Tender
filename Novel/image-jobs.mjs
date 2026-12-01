@@ -12,28 +12,38 @@ const headers = { 'Content-Type': 'application/json', apikey: '0000000000', 'Cli
 const endpoint = 'https://aihorde.net/api/v2/generate/';
 const publicFields = { _id:0, id:1, mode:1, position:1, status:1, error:1, wait:1, created:1, updated:1 };
 await jobs.updateMany({active:{$exists:false},status:{$in:pending}},{$set:{active:true}});
-await jobs.createIndex({branch:1,position:1,active:1},{unique:true,partialFilterExpression:{active:true}});
-await jobs.dropIndex('branch_1_position_1').catch(error=>{if(error.code!==27) throw error;});
 await jobs.createIndex({branch:1,position:1,created:-1});
-
-export function imageJobs(branch) {
-    return jobs.aggregate([{$match:{branch}},{$sort:{position:1,created:-1,_id:-1}},
-        {$group:{_id:'$position',latest:{$first:'$$ROOT'}}},{$replaceWith:'$latest'},{$project:publicFields}]).toArray();
+for(const name of ['branch_1_position_1','branch_1_position_1_active_1']){
+    await jobs.dropIndex(name).catch(error=>{if(error.code!==27) throw error;});
 }
 
-export async function enqueueImage(branch, position, mode='free', requestId=randomUUID()) {
+export async function imageJobs(branch) {
+    const byPosition=new Map();
+    for await(const row of jobs.find({branch},{projection:publicFields}).sort({position:1,created:-1,_id:-1})){
+        if(!byPosition.has(row.position))byPosition.set(row.position,{...row,tasks:[],shots:{}});
+        if(row.status==='done')byPosition.get(row.position).shots[row.mode||'free']??=row.id;
+        if(row.status!=='done')byPosition.get(row.position).tasks.push(row);
+    }
+    return [...byPosition.values()];
+}
+
+export async function enqueueImage(branch, position, mode='free', requestId=randomUUID(), shotId) {
     const now=Date.now();
+    let saved={};
+    if(shotId!==undefined){
+        const source=typeof shotId==='string' && await jobs.findOne({branch,position,id:shotId,status:'done'});
+        if(!source || (source.mode||'free')!==mode || !source.prompt || typeof source.ages!=='string')
+            throw Object.assign(new Error('这个通道的原分镜不可用，请选择换分镜。'),{status:400});
+        for(const key of ['prompt','ages','reference','cast','promptModel','height'])if(source[key]!==undefined)saved[key]=source[key];
+    }
     await jobs.insertOne({_id:branch+'/'+position+'/'+requestId,id:randomUUID(),branch,position,mode,
-        active:true,status:'queued',created:now,updated:now,attempts:0,next:0}).catch(error=>{
+        ...saved,active:true,status:shotId?'submitting':'queued',created:now,updated:now,attempts:0,next:0}).catch(error=>{
         if (error.code !== 11000) throw error;
     });
     return imageJobs(branch);
 }
 
 export function startImageWorker({ settings, source, directory }) {
-    let preparing = false;
-    let submitting = false;
-    let lastSubmit = 0;
     const running = new Set();
     let paused = false;
     let epoch = 0;
@@ -47,11 +57,14 @@ export function startImageWorker({ settings, source, directory }) {
             model:provider.model, stream:false,
             ...(compatible ? {max_tokens:400,temperature:0.1} : {think:false, options:{num_ctx:8192,num_predict:400,temperature:0.1}}),
             messages:descriptionMessages(info,text,context,job.mode==='wai'),
-        }, AbortSignal.timeout(120000));
+        }, AbortSignal.timeout(120000), {retryBusy:false});
         if (result.status === 429) {
-            const reason = await result.text();
-            if (/current generation|concurrent|in progress/i.test(reason)) {
-                await update(job,{status:'queued', next:Date.now()+15000});
+            const reason = await result.json().catch(()=>null);
+            if (reason?.error?.code === 'KYRUNE_BUSY_WRITING') {
+                const after=result.headers.get('retry-after');
+                const ms=/^\d+(?:\.\d+)?$/.test(after||'')?Number(after)*1000:Date.parse(after)-Date.now();
+                const delay=Number.isFinite(ms) ? Math.max(0,ms) : 2000;
+                await update(job,{status:'queued',error:'文本服务返回忙碌，正在重试分镜。',next:Math.min(job.created+45*60000+1,Date.now()+delay)});
                 return;
             }
             throw new Error('画面提示词请求已达服务限额，请稍后重试。');
@@ -69,13 +82,18 @@ export function startImageWorker({ settings, source, directory }) {
         let referenceNote='';
         const pictured=cast.filter(name=>chooseReference(references.get(name),views.get(name)));
         if(pictured.length){
-            const sheet=new Jimp({width:512,height:768,color:0xe8e5e2ff});
+            let sheet;
             const columns=Math.ceil(Math.sqrt(pictured.length)), rows=Math.ceil(pictured.length/columns);
             const w=Math.floor(512/columns), h=Math.floor(768/rows);
             for(const [index,name] of pictured.entries()){
                 const pic=await Jimp.read(await readFile(chooseReference(references.get(name),views.get(name))));
-                pic.contain({w,h});
-                sheet.composite(pic,(index%columns)*w,Math.floor(index/columns)*h);
+                if(pictured.length===1 && job.mode==='wai'){
+                    sheet=pic.scaleToFit({w:768,h:768});
+                }else{
+                    sheet??=new Jimp({width:512,height:768,color:0xe8e5e2ff});
+                    pic.contain({w,h});
+                    sheet.composite(pic,(index%columns)*w,Math.floor(index/columns)*h);
+                }
             }
             referenceFile=job.id+'.reference.png';
             await writeFile(join(directory,referenceFile),await sheet.getBuffer('image/png'));
@@ -84,7 +102,9 @@ export function startImageWorker({ settings, source, directory }) {
         const profiles=cast.filter(name=>typeof info.visual_cast?.[name]==='string')
             .map(name=>name+'：'+info.visual_cast[name]).join(' ');
         const counted='画面共'+cast.length+'人。'+profiles;
-        const imagePrompt=job.mode==='wai' ? [description,'Anime illustration. Visible people: '+cast.length+'.',
+        const framing=cast.length===1?'Solo illustration. Exactly one person in frame, performing only the described action; the observer stays off camera.':'Anime illustration. Visible people: '+cast.length+'.';
+        const identity=cast.includes(info.name) && info.extensions?.nightread?.portrait_identity_en;
+        const imagePrompt=job.mode==='wai' ? [framing,description,identity,
             pictured.length && 'Use the reference for identity only. In reading order, the reference portraits correspond to scene subjects '+pictured.map(name=>cast.indexOf(name)+1).join(', ')+'. Follow the described pose, clothing and setting.'].filter(Boolean).join(' ') :
             counted+description+' 动漫插画。'+referenceNote;
         await update(job,{promptModel:provider.model,prompt:imagePrompt,ages,cast,reference:referenceFile,status:'submitting',next:0});
@@ -100,6 +120,12 @@ export function startImageWorker({ settings, source, directory }) {
         if(!claimed.modifiedCount)return;
         const response=await fetch('https://api.openuncensored.com/v1/images/'+(reference?'edits':'generations'),{
             method:'POST',headers:{Authorization:'Bearer '+key.trim(),'Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(480000)});
+        if(response.status===429){
+            const after=response.headers.get('retry-after');
+            const delay=/^\d+(?:\.\d+)?$/.test(after||'')?Number(after)*1000:Date.parse(after)-Date.now();
+            await update(job,{status:'submitting',next:Math.min(job.created+45*60000+1,Date.now()+Math.max(15000,delay||0))});
+            return;
+        }
         if(!response.ok)throw new Error('WAI 快速生成失败（HTTP '+response.status+'）。');
         const data=await response.json();
         const output=data.data?.[0];
@@ -188,15 +214,11 @@ export function startImageWorker({ settings, source, directory }) {
                 if(job.status==='rendering'){await update(job,{status:'failed',error:'WAI 请求已发出，结果未能取回。再次生成将另计费用。'});continue}
                 if(Date.now()-job.created>45*60000){await update(job,{status:'failed',error:'排队时间过长，请重试。'});continue}
                 if(job.status==='waiting'){void execute(job,poll);continue}
-                if(['queued','preparing'].includes(job.status)&&!preparing){
-                    preparing=true;
-                    void execute(job,async j=>{try{await update(j,{status:'preparing'});await prepare(j)}finally{preparing=false}});
+                if(['queued','preparing'].includes(job.status)){
+                    void execute(job,async j=>{await update(j,{status:'preparing',error:''});await prepare(j)});
                 }
                 if(job.status==='submitting' && job.mode==='wai'){void execute(job,renderWai);continue}
-                if(job.status==='submitting'&&!submitting&&Date.now()-lastSubmit>700){
-                    submitting=true;lastSubmit=Date.now();
-                    void execute(job,async j=>{try{await submit(j)}finally{submitting=false}});
-                }
+                if(job.status==='submitting')void execute(job,submit);
             }
         }catch{/* Retry the persisted queue after temporary database outages. */}
     };

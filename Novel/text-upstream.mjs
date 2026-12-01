@@ -4,20 +4,31 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
+export const firstTextTimeoutMs = 120_000;
 
-export async function upstream(config, payload, signal) {
-    const key = process.env[config.keyEnv] ||
-        (config.keyFile && (await readFile(join(root, config.keyFile), 'utf8')).trim());
+export async function serviceKey(config) {
+    if (config.keyEnv && process.env[config.keyEnv]?.trim()) return process.env[config.keyEnv].trim();
+    if (!config.keyFile) return '';
+    try { return (await readFile(join(root, config.keyFile), 'utf8')).trim(); }
+    catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+}
+
+export async function upstream(config, payload, signal, {retryBusy=true}={}) {
+    const key = await serviceKey(config);
+    if ((config.keyEnv || config.keyFile) && !key)
+        throw Object.assign(new Error('电脑端尚未配置此服务的密钥。'), {status:503});
+    if (config.protocol==='ollama' && Number.isInteger(config.gpuLayers))
+        payload={...payload,options:{...payload.options,num_gpu:config.gpuLayers}};
     const request = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(key && { Authorization: 'Bearer ' + key }) },
         body: JSON.stringify(payload), signal, redirect: 'error',
     };
-    const busyDeadline = Date.now() + 45_000;
+    const busyDeadline = Date.now() + (payload.stream === true ? firstTextTimeoutMs : 45_000);
     let backoff = 2000;
     for (;;) {
         const response = await fetch(config.url, request);
-        if (response.status !== 429 || config.protocol !== 'openai') return response;
+        if (!retryBusy || response.status !== 429 || config.protocol !== 'openai') return response;
         const error = await response.clone().json().catch(() => null);
         if (error?.error?.code !== 'KYRUNE_BUSY_WRITING') return response;
         // This code means the new request was rejected before generation began.
@@ -26,7 +37,9 @@ export async function upstream(config, payload, signal) {
         const seconds = Number(retryAfter);
         const minimum = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
         const wait = Math.max(backoff, minimum || 0);
-        if (Date.now() + wait > busyDeadline) {
+        const remaining = busyDeadline - Date.now();
+        if (wait >= remaining) {
+            if (payload.stream === true && remaining > 0) await delay(remaining, undefined, {signal});
             throw Object.assign(new Error('模型仍在生成上一条回复，请稍后重新发送。'), { status: 429 });
         }
         await delay(wait, undefined, { signal });

@@ -16,3 +16,5 @@ runtime/android-toolchain/
 runtime/browser-profile/
 *.p12
 *.gguf
+/.tmp/
+/测试记录/

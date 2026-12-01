@@ -31,7 +31,8 @@ async function load() {
             row('最近生成速度', previous?.speed == null ? '暂无数据' : previous.speed.toFixed(1) + ' Token/秒'),
             row('模型显存', result.loaded == null ? '暂无本地运行数据' : result.loaded.map(model =>
                 model.name + ' · ' + (model.vram / 1024 ** 3).toFixed(2) + ' GiB').join('\n') || '本地模型未加载'),
-            ...engines.map(([key, label]) => row(label, result.capabilities[key] ? '已配置' : '未配置')),
+            ...engines.map(([key, label]) => row(label, key==='speech' && result.capabilities.speech && result.speechReady===false
+                ? '等待配音服务配置' : result.capabilities[key] ? '已配置' : '未配置')),
         );
     } catch {
         panel.replaceChildren(row('连接失败', '请检查电脑上的小说服务。'));
