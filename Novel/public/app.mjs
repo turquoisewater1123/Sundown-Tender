@@ -2142,7 +2142,7 @@ function dialogueControls(message) {
 }
 const playLabels={
     idle:['听对白','播放角色对白'], loading:['准备中','取消准备对白'],
-    playing:['停止播放','停止播放'], finished:['再听一次','重新播放角色对白'], error:['重新播放','重试播放角色对白'],
+    playing:['停止','停止播放'], finished:['重听','重新播放角色对白'], error:['重试','重试播放角色对白'],
 };
 function updatePlayButton(button) {
     const position=Number(button.dataset.position);

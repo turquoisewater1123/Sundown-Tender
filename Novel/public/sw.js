@@ -1,4 +1,4 @@
-const cacheName = 'novel-shell-v22';
+const cacheName = 'novel-shell-v23';
 const files = ['', 'app.mjs', 'voice-library.mjs','voice-scenes.mjs','mandarin-index.mjs','voice-samples.mjs', 'character-wallpaper.mjs', 'wallpaper-faces.json', 'status.mjs', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const scope = self.registration.scope;
 self.addEventListener('install', event => {

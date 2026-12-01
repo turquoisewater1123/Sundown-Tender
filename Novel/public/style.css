@@ -280,22 +280,26 @@ dialog#art-viewer { inset:0; height:100dvh; max-height:none; border-radius:0; ba
 .top :is(#phone,#inspect) svg { width:20px; height:20px; }
 .messages { padding-top:25px; }
 .message-top { min-height:34px; }
-.dialogue-controls { display:flex; align-items:center; width:fit-content; max-width:100%; margin-top:6px; padding:2px; border:1px solid #ffffff92; border-radius:28px; background:#faf7f3f5; color:#493e43; box-shadow:0 2px 8px #22162420; }
-.dialogue-play { display:flex; align-items:center; gap:7px; min-height:44px; min-width:128px; padding:0 10px 0 5px; border-radius:24px; font:600 13px/1.2 system-ui,sans-serif; white-space:nowrap; }
-.dialogue-mark { display:flex; align-items:center; justify-content:center; gap:2px; flex:none; width:27px; height:27px; border-radius:50%; background:hsl(var(--story-hue) 24% 89%); color:hsl(var(--story-hue) 31% 28%); }
-.dialogue-mark .glyph { width:15px; height:15px; stroke-width:2; }
+.dialogue-controls { display:flex; align-items:center; width:fit-content; max-width:100%; gap:3px; }
+/* 文字和小图标仅占 24px 高，按钮的透明区域保留 44px 触摸高度。 */
+.dialogue-play,.dialogue-controls .dialogue-settings { position:relative; isolation:isolate; display:inline-flex; align-items:center; justify-content:center; gap:4px; min-width:44px; height:44px; padding:0 7px 8px; color:#423a40; border-radius:8px; white-space:nowrap; font:550 12px/1.2 system-ui,sans-serif; }
+.dialogue-play::before,.dialogue-settings::before { content:""; position:absolute; z-index:-1; inset:6px 0 auto; height:24px; border-radius:12px; background:#faf7f3eb; }
+.dialogue-mark { display:flex; align-items:center; justify-content:center; gap:1px; flex:none; width:12px; height:14px; color:hsl(var(--story-hue) 30% 31%); }
+.dialogue-mark .glyph { width:12px; height:12px; stroke-width:2; }
 .dialogue-play[data-state=idle] .glyph { fill:currentColor; }
-.dialogue-play[aria-pressed=true] { background:hsl(var(--story-hue) 22% 28%); color:#fff; }
-.dialogue-play[aria-pressed=true] .dialogue-mark { background:#ffffff20; color:inherit; }
-.dialogue-play[data-state=loading] .dialogue-mark::after { content:""; width:11px; height:11px; border:2px solid #ffffff59; border-top-color:currentColor; border-radius:50%; }
-.dialogue-mark i { width:2px; height:7px; border-radius:2px; background:currentColor; }
-.dialogue-mark i:nth-child(2) { height:14px; }
-.dialogue-mark i:nth-child(3) { height:10px; }
-.dialogue-detail { margin-inline-start:auto; font:500 11px/1 system-ui,sans-serif; font-variant-numeric:tabular-nums; opacity:.85; }
-.dialogue-controls .dialogue-settings { gap:5px; border-radius:20px; padding:0 11px; color:#62555d; font-size:13px; }
-.dialogue-controls .dialogue-settings .glyph { width:15px; height:15px; }
+.dialogue-play[aria-pressed=true] { color:white; }
+.dialogue-play[aria-pressed=true]::before { background:hsl(var(--story-hue) 23% 29%); box-shadow:inset 0 0 0 1px #ffffff50; }
+.dialogue-play[aria-pressed=true] .dialogue-mark { color:inherit; }
+.dialogue-play[data-state=loading] .dialogue-mark::after { content:""; width:9px; height:9px; border:1.5px solid #ffffff59; border-top-color:currentColor; border-radius:50%; }
+.dialogue-mark i { width:2px; height:5px; border-radius:2px; background:currentColor; }
+.dialogue-mark i:nth-child(2) { height:11px; }
+.dialogue-mark i:nth-child(3) { height:8px; }
+.dialogue-detail { font:500 10px/1 system-ui,sans-serif; font-variant-numeric:tabular-nums; opacity:.86; }
+.dialogue-detail:empty { display:none; }
+.dialogue-controls .dialogue-settings { color:#554d52; }
+.dialogue-settings::before { background:#faf7f3db; }
+.dialogue-controls .dialogue-settings .glyph { width:12px; height:12px; }
 @media (prefers-reduced-motion:no-preference) {
-    .dialogue-play { transition:background-color .16s,color .16s; }
     .dialogue-play[data-state=loading] .dialogue-mark::after { animation:dialogue-spin .8s linear infinite; }
     .dialogue-mark i { animation:dialogue-level .65s ease-in-out infinite alternate; }
     .dialogue-mark i:nth-child(2) { animation-delay:-.4s; }

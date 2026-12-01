@@ -49,6 +49,10 @@ node --env-file=.env Novel/verify-migration.mjs
 
 每条回复可选择免费慢速（AI Horde · MeinaMix）或付费快速（OpenUncensored · WAI Illustrious）。快速通道需在服务器 .env 设置 OPENUNCENSORED_API_KEY 后重启。两种通道都用当前文本模型准备分镜。每次重生成会追加一张，可单独放大和删除。
 
+## 对白配音
+
+在服务器的 `.env` 填写 `GIGGY_API_KEY` 并重启夜读，即可使用 Giggy 的普通话女声。已有部署若在 `Novel/settings.json` 中保留了旧的 `speech` 配置，只需用 `Novel/settings.example.json` 中的 `speech` 一项更新它。角色回复气泡下方的「听对白」朗读台词，「音色」可为这条回复或其中一位角色选声音。重复播放同一份配音使用缓存，音色馆试听使用随应用提供的录音。
+
 ## Android 构建
 
 安装 JDK 17，设置 JAVA_HOME；安装 Android SDK platform 35 和 build-tools 35.0.0，设置 ANDROID_HOME。Windows 执行 powershell -ExecutionPolicy Bypass -File Novel/android/Build-Android.ps1，产物为 Novel/downloads/NightRead-Android.apk。首次构建会生成本机签名，后续更新同一安装包须保留原签名。

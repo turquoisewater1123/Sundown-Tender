@@ -9,7 +9,12 @@
     "keyEnv": "KYRUNE_API_KEY"
   },
   "httpsHost": null,
-  "speech": null,
+  "speech": {
+    "protocol": "giggy-fast",
+    "url": "https://api.giggy.ai/v1/text-to-speech",
+    "model": "giggyspeech",
+    "keyEnv": "GIGGY_API_KEY"
+  },
   "transcription": null,
   "image": null,
   "video": null
