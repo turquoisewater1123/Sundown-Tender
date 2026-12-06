@@ -15,7 +15,7 @@ foreach ($app in 'Novel','SillyTavern') {
         Set-Content $stamp $lock
     }
 }
-& $node runtime/prepare-tavern.mjs
+& $node --env-file=.env runtime/prepare-tavern.mjs
 if ($LASTEXITCODE) { throw 'Tavern initialization failed.' }
 $net = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.IPv4Address -and (!$InterfaceAlias -or $_.InterfaceAlias -eq $InterfaceAlias) } | Select-Object -First 1
 if (!$net) { throw 'No active LAN adapter found.' }

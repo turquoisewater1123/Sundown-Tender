@@ -9,7 +9,7 @@ Casper 当前电脑有两份目录，**拉取仓库不会自动更新正在运�
 
 | 位置 | 用途 | 启动方式 |
 | --- | --- | --- |
-| `D:\模型` | 当前使用的便携版；本地 MongoDB、Ollama、手机入口 | 计划任务 `Local SillyTavern` → `Keep-Tavern-Running.ps1` |
+| `D:\模型` | 当前使用的便携版；本地 MongoDB、Kyrune 文本接口、手机入口 | 计划任务 `Local SillyTavern` → `Keep-Tavern-Running.ps1` |
 | `D:\模型\Sundown-Tender` | Git 仓库副本；通过 `.env` 的 `MONGODB_URI` 连接数据库 | `Run.ps1` |
 
 仓库版与便携版的 `Novel/mongo.mjs`、Android 默认地址和工具链设置存在部署差异，不能把整个目录相互覆盖。
@@ -24,7 +24,6 @@ Casper 当前电脑有两份目录，**拉取仓库不会自动更新正在运�
 | 电脑诊断页 | `http://127.0.0.1:8002/novel/control` | 查看运行状态 |
 | 诊断接口 | `http://127.0.0.1:8002/novel/api/diagnostics` | 不会主动生成聊天 |
 | SillyTavern | `http://127.0.0.1:8000/` | 独立酒馆界面 |
-| Ollama（便携版） | `http://127.0.0.1:11435` | 云文本模型不依赖本地推理 |
 | MongoDB（当前便携版） | `127.0.0.1:27028` | 副本集 `nightread`；仅本机 |
 
 查当前地址和监听者：
@@ -108,7 +107,7 @@ Get-Content .\logs\mongodb.log -Tail 50
 Get-Content .\logs\watch-mobile.err.log -Tail 30 -Wait
 ```
 
-酒馆与 Ollama 对应 `watch-tavern.*.log`、`watch-ollama.*.log`。仓库版 `Run.ps1` 的网关日志输出到启动窗口，不保证存在这些守护日志。
+酒馆守护日志为 `watch-tavern.*.log`。仓库版 `Run.ps1` 的网关日志输出到启动窗口，不保证存在这些守护日志。
 分享故障日志前删除凭据、连接串、私人聊天内容。
 
 ## 5. 安全重启与停止

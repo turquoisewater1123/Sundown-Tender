@@ -46,18 +46,18 @@ try {
     const composer = await page.locator('#send_textarea').boundingBox();
     assert.ok(composer && composer.width > 220);
 
-    await page.waitForFunction(() => window.SillyTavern.getContext().onlineStatus === 'roleplay-qwen35:9b-q4');
-    assert.match(await page.locator('#ollama_model option:checked').textContent(), / · best$/);
+    await page.waitForFunction(() => window.SillyTavern.getContext().mainApi === 'openai' && SillyTavern.getContext().onlineStatus !== 'no_connection');
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().chatCompletionSettings.custom_model), 'kyrune-mini-1.0-free');
     let requestBody;
-    await page.route('**/api/backends/text-completions/generate', route => {
+    await page.route('**/api/backends/chat-completions/generate', route => {
         requestBody = route.request().postDataJSON();
-        const chunks = status.split(/(?=\n)/).map(chunk => 'data: ' + JSON.stringify({ choices: [{ text: chunk }] }) + '\n\n');
+        const chunks = status.split(/(?=\n)/).map(chunk => 'data: ' + JSON.stringify({ choices: [{ delta: { content: chunk } }] }) + '\n\n');
         return route.fulfill({ status: 200, contentType: 'text/event-stream', body: chunks.join('') + 'data: [DONE]\n\n' });
     });
     await page.locator('#send_textarea').fill('我拿起手电，留在门口听。');
     await page.locator('#send_but').tap();
     await page.waitForFunction(() => document.querySelector('.scene-body')?.textContent.includes('旧录音室'));
-    assert.ok(requestBody.prompt.includes('字段随当前故事选择'));
+    assert.ok(requestBody.messages.some(message => String(message.content).includes('字段随当前故事选择')));
     await panel.locator('summary').tap();
     for (const phrase of ['旧录音室', '远处的访客', '铜钥匙', '4/5', '35%']) {
         assert.ok((await panel.innerText()).includes(phrase), phrase);

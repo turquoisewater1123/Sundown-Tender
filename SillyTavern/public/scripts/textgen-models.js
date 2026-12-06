@@ -495,7 +495,7 @@ export async function loadOllamaModels(data) {
     for (const model of data) {
         const option = document.createElement('option');
         option.value = model.id;
-        option.text = model.id === 'roleplay-qwen35:9b-q4' ? `${model.name} · best` : model.name;
+        option.text = model.name;
         option.selected = model.id === textgen_settings.ollama_model;
         $('#ollama_model').append(option);
     }

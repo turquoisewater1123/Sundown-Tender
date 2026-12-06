@@ -1,3 +1,4 @@
+import { configureTavernChat } from './tavern-chat.mjs';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { crc32, deflateSync } from 'node:zlib';
 
@@ -24,21 +25,12 @@ await cp(local('assets/scene-status/status.mjs'), tavern('public/scripts/local-s
 const settings = await readJson('default/content/settings.json');
 const instruct = await readJson('default/content/presets/instruct/ChatML.json');
 const context = await readJson('default/content/presets/context/ChatML.json');
-Object.assign(settings, { firstRun: false, main_api: 'textgenerationwebui', max_context: 4096, amount_gen: 420 });
-Object.assign(settings.textgenerationwebui_settings, {
-    type: 'ollama',
-    server_urls: { ollama: 'http://127.0.0.1:11435' },
-    ollama_model: 'meissa:7b-q4',
-    streaming: true,
-    temp: 0.8,
-    top_p: 0.9,
-});
 Object.assign(settings.power_user, {
     auto_connect: true,
     instruct: { ...instruct, preset: instruct.name, enabled: true, names_behavior: 'none' },
     context: { ...context, preset: context.name },
 });
-await writeNew(new URL('settings.json', profile), JSON.stringify(settings, null, 2));
+
 
 const config = (await read('default/config.yaml'))
     .replace(/(browserLaunch:[\s\S]*?\r?\n  enabled:) true/, '$1 false')
@@ -48,6 +40,7 @@ const config = (await read('default/config.yaml'))
     .replace(/^enableServerPluginsAutoUpdate: true/m, 'enableServerPluginsAutoUpdate: false')
     .replace(/^(  keepAlive:) -1/m, '$1 300');
 await writeNew(tavern('config.yaml'), config);
+await configureTavernChat({ root, profile, defaults: settings });
 
 function chunk(type, contents) {
     const header = Buffer.alloc(8);

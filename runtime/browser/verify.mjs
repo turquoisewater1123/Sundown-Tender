@@ -26,7 +26,7 @@ try {
 
     await page.waitForFunction(() => SillyTavern.getContext().onlineStatus !== 'no_connection',
         undefined, { timeout: 20000 });
-    const stream = page.waitForResponse(response => response.url().endsWith('/api/backends/text-completions/generate'), { timeout: 90000 });
+    const stream = page.waitForResponse(response => response.url().endsWith('/api/backends/chat-completions/generate'), { timeout: 90000 });
     await page.locator('#send_textarea').fill('我接过毛巾，把门关上。「我听见了一句话，像是在念你们电台的旧台呼。你想上去看看吗？」\n\n（请用一小段正文续写，正文后按上一条回复的格式附上完整的 json 状态代码块。）');
     await page.locator('#send_but').click();
     const reply = await stream;

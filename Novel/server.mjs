@@ -13,6 +13,7 @@ import { upstream, serviceKey, firstTextTimeoutMs } from './text-upstream.mjs';
 import { dialogueAudio, voiceCatalogue, validateChoice, saveDefaultVoice, previewVoice } from './dialogue-speech.mjs';
 import { sampleFile } from './public/mandarin-index.mjs';
 import { markedProse, speakerProse, speakerRule } from './speaker-segments.mjs';
+import { asksAboutHistory, composeDialogue } from './dialogue-memory.mjs';
 import { read as readCard } from '../SillyTavern/src/character-card-parser.js';
 import { chineseStateSubset, parseSceneStatus, parseStateBlock, stripSceneStatusForDisplay } from '../assets/scene-status/status.mjs';
 
@@ -446,31 +447,6 @@ function copyDetector(rows) {
         return history.some(old=>{let hits=0;for(const part of parts) if(old.has(part)) hits++;return hits>=parts.size*.68;});
     };
 }
-async function oldMemory(rows, config, signal) {
-    // Cache fixed chronological blocks. A fork can reuse only byte-identical history.
-    const blocks=[];
-    for(let offset=0;offset<rows.length;offset+=8) {
-        const group=rows.slice(offset,offset+8);
-        const content=group.map(r=>(r.role==='user'?'玩家：':'角色：')+r.text).join('\n');
-        const key=createHash('sha256').update('memory-v1'+content).digest('hex');
-        const collection=database.collection('story_memory');
-        let memo=(await collection.findOne({_id:key}))?.memo;
-        if(!memo) {
-            const compatible=config.protocol==='openai';
-            try {
-                const reply=await upstream(config,{model:config.model,stream:false,
-                    ...(compatible?{max_tokens:230}:{think:false,options:{temperature:0,num_ctx:config.context,num_predict:230}}),
-                    messages:[{role:'system',content:'把以下历史对话压缩成不超过120字的中文备忘。只写已经发生的事实、人物明确表达的决定和仍待处理的问题。区分玩家猜测和事实，不抄台词，不续写。'},
-                        {role:'user',content}]},AbortSignal.any([signal,AbortSignal.timeout(35000)]));
-                if(reply.ok){const out=await reply.json();const value=compatible?out.choices?.[0]?.message?.content:out.message?.content;
-                    if(typeof value==='string' && /\p{Script=Han}/u.test(value)) memo=value.trim().slice(0,180);}
-                if(memo) await collection.updateOne({_id:key},{$set:{memo}},{upsert:true});
-            } catch(error){if(signal.aborted) throw error;}
-        }
-        if(memo) blocks.push(memo);
-    }
-    return blocks.length>5 ? [blocks[0],...blocks.slice(-4)].join('\n') : blocks.join('\n');
-}
 async function prompt(entry, info, text, config, assets, signal) {
     const budget=Math.max(600,Math.floor((config.context-config.output)*.85));
     const query=[text,...entry.messages.filter(r=>r.role==='user').slice(-1).map(r=>r.text)].join('\n').toLowerCase();
@@ -480,8 +456,18 @@ async function prompt(entry, info, text, config, assets, signal) {
     const deferScenario=duplicatedLore && !duplicatedLore.constant &&
         Array.isArray(duplicatedLore.keys) && !duplicatedLore.keys.some(key=>typeof key==='string' && key && query.includes(key.toLowerCase()));
     const guide=catalogTranslations[entry.card] ? null : storyGuides[entry.card];
-    const identity=['description','personality',...(deferScenario ? [] : ['scenario']),'system_prompt','post_history_instructions']
-        .map(key=>capture(info[key],Math.floor(budget*.11))).filter(Boolean).join('\n\n');
+    const playerRole=guide?.role || info.extensions?.nightread?.guide?.role;
+    // 玩家查问旧约时，未发生的备选走向不能混进已发生的对话。
+    const recall=asksAboutHistory(text) && entry.messages.some(row=>row.role==='user');
+    const fields=recall ? ['personality','system_prompt'] :
+        ['description','personality',...(deferScenario ? [] : ['scenario']),'system_prompt','post_history_instructions'];
+    const identity=fields.map(key=>{
+        const source=info[key];
+        // 卡内写给读者的「你是……」另列身份，避免把玩家角色分给 assistant。
+        const content=key==='system_prompt' && playerRole && typeof source==='string'
+            ? source.replace(playerRole,'') : source;
+        return capture(content,Math.floor(budget*.11));
+    }).filter(Boolean).join('\n\n');
     const recentStates=entry.messages.filter(r=>r.role==='assistant' && r.state).slice(-2);
     const current=recentStates.at(-1)?.state || {};
     const fresh=freshSceneState(recentStates.at(-1),recentStates.at(-2));
@@ -503,21 +489,6 @@ async function prompt(entry, info, text, config, assets, signal) {
     const currentState=JSON.stringify(visibleState);
     const observers=witnessHistory([...entry.messages,{role:'user',text}]);
     const voice=capture(info.extensions?.nightread?.voice,240);
-    const messages=[];
-    // Reserve space for the world book, memory and framing. UTF-8 byte counts
-    // conservatively bound history without depending on a provider's tokenizer.
-    let remaining=budget-Buffer.byteLength(identity+currentState+text+systemRule+speakerRule+storyStateRule(info)+observers+voice)-budget*.24-1400;
-    for(let index=entry.messages.length-1;index>=0;index--){
-        const row=entry.messages[index];
-        const content=row.role==='assistant'?markedProse(row):row.text;
-        const cost=Buffer.byteLength(content)+12;
-        if(cost>remaining) break;
-        messages.unshift({role:row.role,content});
-        remaining-=cost;
-    }
-    if(messages.length>1 && messages[0].role==='assistant' && messages.length<entry.messages.length) messages.shift();
-    const older=entry.messages.slice(0,entry.messages.length-messages.length);
-    const memory=older.length ? await oldMemory(older,config.memory || config,signal) : '';
     const lore = [...book];
     const world = info.extensions?.world;
     if (safeName(world)) {
@@ -534,17 +505,18 @@ async function prompt(entry, info, text, config, assets, signal) {
     const candidates=galleryChoices(info,assets,entry.messages);
     const artRule=Object.keys(candidates).length ? '\n写状态块时，第一个键固定为「本轮配图」。对照本轮实际地点、事件与下列插图的适用条件，命中就写对应图键，均不吻合写「无」。每轮明确给出决定，不要为配图改写剧情。可选套图：'+JSON.stringify(candidates) : '';
     const notes = [
-        `角色：${capture(info.name, 100)}\n${identity}`,
-        guide?.excerpt && `玩家身份：${guide.role}\n亲密题材：${guide.themes}\n以下仅供人物语气参考，尚未发生，不要复演：${guide.excerpt}`,
-        memory && `此前已发生的事（仅供记忆）：${memory}`,
+        `assistant 扮演的角色：${capture(info.name,100)}`,
+        playerRole && `以下身份写给玩家（user），引文中的「你」是玩家：${JSON.stringify(capture(playerRole,500))}`,
+        identity,
+        guide?.themes && `亲密题材：${guide.themes}`,
         observers && '旁观线索，按时间排列。疑问和猜测保留不确定性，离场或换景以后按最新叙述处理：\n'+observers,
         voice && '角色说话习惯：'+voice,
         loreText && `相关世界设定：${capture(loreText, budget * 0.08)}`,
         `上一轮动态状态：${currentState}`,
         Object.keys(assets).length && `媒体键：${Object.keys(assets).join('、').slice(0, 300)}`,
     ].filter(Boolean).join('\n\n');
-    return [{ role: 'system', content: substitutions(notes, info.name) + '\n\n' + systemRule + storyStateRule(info) + '先正面回应玩家最后的问题或动作。成年人亲密戏沿用角色自己的语气与本轮亲密程度，按实际人数写清谁发起动作、动作指向谁以及哪些人作出回应，独处时聚焦角色自身的变化；普通交流按当前话题发展。玩家选择其他话题时，让背景线索暂时留在背景里，不用它比喻当前互动。沿用已发生的事实，推进一小步，不复演已结束的场景。'+artRule },
-        ...messages, { role: 'user', content: text }];
+    const rules=systemRule + storyStateRule(info) + '先正面回应玩家最后的问题或动作。成年人亲密戏沿用角色自己的语气与本轮亲密程度，按实际人数写清谁发起动作、动作指向谁以及哪些人作出回应，独处时聚焦角色自身的变化；普通交流按当前话题发展。玩家选择其他话题时，让背景线索暂时留在背景里，不用它比喻当前互动。沿用已发生的事实，推进一小步，不复演已结束的场景。'+artRule+'\n'+speakerRule;
+    return composeDialogue({rules,notes:substitutions(notes,info.name),rows:entry.messages,text,context:config.context,output:config.output});
 }
 
 function needsChinese(text, name) {
@@ -670,39 +642,32 @@ async function generate(req, res, id, input) {
     };
     try {
         subscribeTurn(task,res);
-        const { text: primary } = await settings();
+        const { text: config } = await settings();
         const { info, assets } = await card(entry.card);
         const repeats=copyDetector(entry.messages);
-        const fallback=primary.localFallback && primary.memory?.protocol==='ollama' ? primary.memory : null;
-        let config=primary, conversation, compatible, options, stream, first;
-        for (;;) {
-            conversation=await prompt(entry,info,text,config,assets,abort.signal);
-            conversation[0].content+='\n'+speakerRule;
-            compatible=config.protocol==='openai';
-            options=compatible ? {max_tokens:config.output} : {
-                think:false,options:{num_ctx:config.context,num_predict:config.output,temperature:0.75},
-            };
-            const startLimit=new AbortController();
-            const timer=setTimeout(()=>startLimit.abort(),firstTextTimeoutMs);
-            try {
-                const signal=AbortSignal.any([startLimit.signal,abort.signal,AbortSignal.timeout(180000)]);
-                stream=generationFrames(config,conversation,options,signal);
-                do {
-                    first=await stream.next();
-                    if (first.done || (!first.value?.message?.content && !first.value?.choices?.[0]?.delta?.content &&
-                        (first.value?.done || first.value?.choices?.[0]?.finish_reason))) fail(502,'模型没有返回正文。');
-                } while (!(first.value.message?.content || first.value.choices?.[0]?.delta?.content));
-                break;
-            } catch (error) {
-                await stream?.return();
-                if (abort.signal.aborted) throw error;
-                const reason=startLimit.signal.aborted ? '等待模型首段回复超时。' : error.status ? error.message : '无法连接到模型服务。';
-                console.warn('Novel model start:',config.model,error.cause?.code || error.status || error.name);
-                if (!fallback || config===fallback) fail(503,reason+'请在本页重试。');
-                event({status:reason+'正在用本机中文模型续写…'});
-                config=fallback;
-            } finally { clearTimeout(timer); }
-        }
+        const conversation=await prompt(entry,info,text,config,assets,abort.signal);
+        const compatible=config.protocol==='openai';
+        const options=compatible ? {max_tokens:config.output} : {
+            think:false,options:{num_ctx:config.context,num_predict:config.output,temperature:0.75},
+        };
+        let stream, first;
+        const startLimit=new AbortController();
+        const timer=setTimeout(()=>startLimit.abort(),firstTextTimeoutMs);
+        try {
+            const signal=AbortSignal.any([startLimit.signal,abort.signal,AbortSignal.timeout(180000)]);
+            stream=generationFrames(config,conversation,options,signal);
+            do {
+                first=await stream.next();
+                if (first.done || (!first.value?.message?.content && !first.value?.choices?.[0]?.delta?.content &&
+                    (first.value?.done || first.value?.choices?.[0]?.finish_reason))) fail(502,'模型没有返回正文。');
+            } while (!(first.value.message?.content || first.value.choices?.[0]?.delta?.content));
+        } catch (error) {
+            await stream?.return();
+            if (abort.signal.aborted) throw error;
+            const reason=startLimit.signal.aborted ? '等待模型首段回复超时。' : error.status ? error.message : '无法连接到模型服务。';
+            console.warn('Novel model start:',config.model,error.cause?.code || error.status || error.name);
+            fail(503,reason+'请在本页重试。');
+        } finally { clearTimeout(timer); }
         let raw = '';
         let displayed = '';
         let hidden = false;

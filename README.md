@@ -1,6 +1,6 @@
 # Sundown Tender · 夜读
 
-Windows 电脑运行服务，手机用浏览器或 Android 客户端访问。仓库包含夜读前后端、Android Java 源码和可安装 APK、六个示例剧本、状态卡扩展，以及随项目修改的 SillyTavern 完整源码。酒馆的上游版本为 SillyTavern/SillyTavern 的 82b64a45c34facbc98ff4b9f33c067d3ccab6a17，许可证见 SillyTavern/LICENSE。
+Windows 电脑运行服务，手机用浏览器或 Android 客户端访问。夜读与默认酒馆连接共用 Kyrune 文本服务；首次启动会读取部署者自己的密钥。仓库包含夜读前后端、Android Java 源码和可安装 APK、六个示例剧本、状态卡扩展，以及随项目修改的 SillyTavern 完整源码。酒馆的上游版本为 SillyTavern/SillyTavern 的 82b64a45c34facbc98ff4b9f33c067d3ccab6a17，许可证见 SillyTavern/LICENSE。
 
 ## 首次启动
 

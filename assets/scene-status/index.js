@@ -137,10 +137,9 @@ async function extractAdultState(id, type) {
     const context = SillyTavern.getContext();
     const message = context.chat[id];
     const character = adultCharacter(context);
-    const { type: api, ollama_model: model, server_urls: urls } = context.textCompletionSettings;
     const fieldsBefore = message && stateOf(message);
     const names = [character?.name, context.name1];
-    if (!storyTypes.includes(type) || !character || api !== 'ollama' || !model || !urls.ollama ||
+    if (!storyTypes.includes(type) || !character || context.mainApi !== 'openai' ||
         !message?.mes?.trim() || message.is_user || message.is_system || isChineseState(fieldsBefore, names)) return;
     const original = message.mes;
     if (requests.get(message) === original) return;
@@ -151,22 +150,15 @@ async function extractAdultState(id, type) {
     const facts = [character.name, character.data?.scenario?.slice(0, 650), recent].filter(Boolean).join('\n');
     const extraction = '你是剧本状态记录员。只输出 JSON 对象。取本轮有依据的 6–12 项，按剧情命名。可记录场景、衣着、距离、关系和互动、身体反应、语气、情绪或想法、双方意愿和界限。描述要具体简短。相关但未提及的值用数字 0，不猜测。不硬凑无关字段。文字用字符串，标签用数组，人物用对象分组，有明确范围的量表才用 value、max。';
     const translation = '逐层翻译这个 JSON，翻译所有字段名、文本值、数组标签和量表备注。保留结构、数值和原意，只输出翻译后的 JSON 对象。';
-    const next = '<|im_start|>assistant\n' +
-        (model === 'roleplay-qwen35:9b-q4' ? '<think>\n\n</think>\n\n' : '');
     async function requestState(instruction, input) {
-        const response = await fetch('/api/backends/text-completions/generate', {
-            method: 'POST',
-            headers: context.getRequestHeaders(),
-            signal: AbortSignal.timeout(65000),
-            body: JSON.stringify({
-                api_type: api, api_server: urls.ollama, model, stream: false, format: 'json',
-                temperature: 0.2, num_ctx: context.maxContext, num_predict: 480,
-                stop: ['<|im_end|>', '<|im_start|>'],
-                prompt: `<|im_start|>system\n${chineseRule}\n${instruction}<|im_end|>\n<|im_start|>user\n${input}<|im_end|>\n` + next,
-            }),
+        // 使用酒馆当前的聊天连接，由服务端附加密钥。
+        const output = await context.generateRaw({
+            api: 'openai',
+            systemPrompt: chineseRule + "\n" + instruction,
+            prompt: input,
+            responseLength: 480,
+            trimNames: false,
         });
-        if (!response.ok) return;
-        const output = (await response.json()).response?.trim();
         return output && (parseStateBlock(output, true) || parseSceneStatus(output) ||
             parseStateBlock(output.replace(/^```(?:json)?\s*|\s*```$/gi, ''), true));
     }

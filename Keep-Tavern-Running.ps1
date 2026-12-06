@@ -1,7 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $node = Join-Path $root 'runtime\node\node.exe'
-$ollama = Join-Path $root 'runtime\ollama\ollama.exe'
 $logs = Join-Path $root 'logs'
 $tavern = Join-Path $root 'SillyTavern'
 $mobileScript = Join-Path $root 'runtime\mobile-access.mjs'
@@ -54,19 +53,9 @@ function Ensure-Service($Service) {
     Write-WatchLog "Started $($Service.Name) on $($Service.Address):$($Service.Port), PID $($Service.Process.Id)."
 }
 
-$env:OLLAMA_HOST = '127.0.0.1:11435'
-$env:OLLAMA_MODELS = 'models'
-$env:OLLAMA_NO_CLOUD = '1'
-$env:OLLAMA_NOHISTORY = '1'
-$env:OLLAMA_CONTEXT_LENGTH = '4096'
 $env:SILLYTAVERN_LISTEN = 'false'
 $env:SILLYTAVERN_PORT = '8000'
 $start = Get-Date
-$engine = @{
-    Name='ollama'; Address='127.0.0.1'; Port=11435; Uri='http://127.0.0.1:11435/api/version'; Expected=200
-    Executable=$ollama; CommandPattern='\bserve\b'; Arguments='serve'; Directory=$root
-    Grace=45; RetryAfter=$start; Failures=0; Process=$null
-}
 $web = @{
     Name='tavern'; Address='127.0.0.1'; Port=8000; Uri='http://127.0.0.1:8000/'; Expected=200
     Executable=$node; CommandPattern='\bserver\.js\b'; Arguments='server.js'; Directory=$tavern
@@ -82,7 +71,6 @@ try {
             if ([TavernPower]::SetThreadExecutionState(2147483649) -eq 0) {
                 Write-WatchLog 'Could not register the system-awake request.'
             }
-            Ensure-Service $engine
             Ensure-Service $web
             $wifi = Get-NetIPConfiguration -InterfaceAlias 'WLAN' -ErrorAction SilentlyContinue
             $ip = $wifi.IPv4Address | Select-Object -First 1

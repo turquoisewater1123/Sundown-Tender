@@ -26,9 +26,9 @@ try {
     });
     const panel = page.locator('#local-scene-status');
     if (!process.argv.includes('--formats-only')) {
-    await page.waitForFunction(() => SillyTavern.getContext().onlineStatus === 'roleplay-qwen35:9b-q4');
+    await page.waitForFunction(() => SillyTavern.getContext().mainApi === 'openai' && SillyTavern.getContext().onlineStatus !== 'no_connection');
     const before = await page.evaluate(() => SillyTavern.getContext().chat.length);
-    const response = page.waitForResponse(r => r.url().endsWith('/api/backends/text-completions/generate') &&
+    const response = page.waitForResponse(r => r.url().endsWith('/api/backends/chat-completions/generate') &&
         r.request().postDataJSON()?.stream === true,
         { timeout: 65000 }).catch(() => null);
     await page.locator('#send_textarea').fill('先留在这个包厢里。Rei，我想听你说说现在的心情和你想怎么继续。正文简短一点，我自己决定下一步。');
@@ -38,7 +38,7 @@ try {
     assert.equal(streamed.status(), 200);
     const request = streamed.request().postDataJSON();
     for (const text of ['Rei Kaito', '成人剧本状态面板', '硬性语言要求', '亲密接触或身体反应']) {
-        assert.ok(request.prompt.includes(text), `Prompt is missing ${text}`);
+        assert.ok(request.messages.some(message => String(message.content).includes(text)), `Prompt is missing ${text}`);
     }
     assert.match(await streamed.text(), /data: \[DONE\]/);
     await page.waitForFunction(count => {
