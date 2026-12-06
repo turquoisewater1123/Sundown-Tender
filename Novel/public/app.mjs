@@ -771,6 +771,12 @@ function applyCardColor(card,applyTheme,isCurrent,source=card?.portrait) {
 }
 
 function jump() { reading.scrollTop = reading.scrollHeight; }
+function revealLatestProse() {
+    const prose=$('messages').lastElementChild?.querySelector('.prose');
+    if (!prose || currentTurn()?.reply.isConnected) { jump(); return; }
+    // 给最后一句留出阅读空间，后面的状态、配图仍可向下翻看。
+    reading.scrollTop += prose.getBoundingClientRect().bottom - reading.getBoundingClientRect().top - reading.clientHeight * 0.65;
+}
 const nearBottom = () => reading.scrollHeight - reading.scrollTop - reading.clientHeight < 104;
 let lastReadingHeight = reading.clientHeight;
 new ResizeObserver(() => {
@@ -891,7 +897,6 @@ function messageNode(message, pending = false, previousState) {
     if (!pending && message.role === 'assistant') {
         if (message.state && (Object.keys(message.state).length || message.stateDiagnostics)) {
             const panel = element('details', '', 'turn-state');
-            panel.open = true;
             const previous=previousState === undefined ? branch?.messages.findLast(row=>row.position<message.position && row.role==='assistant' && row.state)?.state : previousState;
             const changes=message.stateChanges || (previous?Object.keys(message.state).filter(key=>JSON.stringify(message.state[key])!==JSON.stringify(previous[key])):[]);
             const ordered=Object.fromEntries([...changes,...Object.keys(message.state)].map(key=>[key,message.state[key]]));
@@ -901,6 +906,11 @@ function messageNode(message, pending = false, previousState) {
             if(message.stateDiagnostics?.initial && message.stateStatus==='carried')
                 panel.append(element('small',message.stateDiagnostics.initial+'；补全结果：'+message.stateDiagnostics.repair,'meter-note'));
             bubble.append(panel);
+            if (changes.length) {
+                const preview=fieldList(Object.fromEntries(changes.filter(key=>Object.hasOwn(message.state,key)).map(key=>[key,message.state[key]])),0,previous);
+                preview.classList.add('changed-fields');
+                bubble.append(preview);
+            }
         }
     }
     for (const media of message.media || []) if(media.type!=='image') bubble.append(image('media/' + media.id, 'attachment', media.type === 'video'));
@@ -924,7 +934,7 @@ function renderBranch(scroll = true) {
     const active=currentTurn();
     if(active && active.position===branch.messages.length)$('messages').append(active.user,active.reply);
     renderHeader();
-    if (scroll) jump();
+    if (scroll) revealLatestProse();
 }
 
 function remember() {
@@ -997,6 +1007,7 @@ async function activate(operation, dialog) {
     if (opening) return;
     const version=++navigationVersion;
     if (dialog === $('shelf') && document.body.dataset.view === 'chat') inboxView.top = dialog.scrollTop;
+    rememberHistoryView();
     opening = true;
     dialog?.setAttribute('aria-busy', 'true');
 
@@ -1008,9 +1019,6 @@ async function activate(operation, dialog) {
         if (version!==navigationVersion) return;
         if (dialog === $('shelf')) {
             readingReturn = ['history','detail'].includes(document.body.dataset.view) ? document.body.dataset.view : 'chat';
-            const backLabel = {history:'返回历史剧本',detail:'返回剧本详情',chat:'返回聊天库'}[readingReturn];
-            $('library').setAttribute('aria-label',backLabel);
-            $('library').title = backLabel;
         } else if (document.body.dataset.view === 'reading') {
             markPage('reading');
         }
@@ -1061,6 +1069,12 @@ function markPage(page) {
     else url.searchParams.delete('page');
     const previous = history.state;
     const route = {page, story:page === 'detail' ? detailId : null, branch:page === 'reading' ? branch?.id : null, returnPage:readingReturn};
+    if (page==='reading') {
+        const label={history:'返回历史剧本',detail:'返回剧本详情',chat:'返回聊天库'}[readingReturn] || '返回聊天库';
+        $('library').setAttribute('aria-label',label);
+        $('library').title=label;
+    }
+    if (page==='history' && previous?.page==='history') route.historyView=previous.historyView;
     if (previous?.nightread && previous.page !== page) {
         history.pushState({...route,nightread:true,hasParent:true},'',url);
     } else {
@@ -1248,6 +1262,7 @@ function renderInbox(menu, entries) {
 
 async function showShelf(page='books') {
     if (opening) { pendingPage = page; return; }
+    rememberHistoryView();
     const version=++navigationVersion;
     stopSpeech();
     if ($('shelf').open && document.body.dataset.view === 'chat') inboxView.top = $('shelf').scrollTop;
@@ -1298,10 +1313,11 @@ async function showShelf(page='books') {
         const showHistory=page==='history';
         $('shelf').querySelector('h2').textContent=showHistory?'历史剧本':'剧本库';
         markPage(showHistory?'history':'books');
-        if (showHistory) renderHistory(menu);
+        const historyView=showHistory && history.state?.historyView;
+        if (showHistory) renderHistory(menu,historyView);
         else renderLibrary(menu);
         if (!$('shelf').open) $('shelf').show();
-        $('shelf').scrollTop=0;
+        $('shelf').scrollTop=historyView?.top || 0;
         if(page==='books' && bookReturn){
             const {query,top,id}=bookReturn;
             bookReturn=null;
@@ -1465,8 +1481,11 @@ function renderDetail(card) {
     start.onclick=()=>newBranch(card,selectedOpening);
     const nav=element('nav','','detail-nav');
     const remove=removeButton('story',card.id,card.title || card.name);
-    remove.classList.add('compact-action');
-    nav.append(back,remove);
+    const more=element('details','','detail-more');
+    const moreLabel=element('summary','•••');
+    moreLabel.setAttribute('aria-label','更多剧本操作');
+    more.append(moreLabel,remove);
+    nav.append(back,more);
     story.append(nav);
     const hero=element('div','','story-cover');
     appendStoryCover(hero,card,'detail-hero');
@@ -1494,7 +1513,8 @@ function renderDetail(card) {
         resume.onclick = ()=>activate(()=>request('branch/'+recent.id),$('shelf'));
         controls.append(resume);
     }
-    controls.append(start);
+    else controls.append(start);
+    nav.insertBefore(controls,more);
     const section=(label,value)=>{
         if(value) story.append(element('h3',label),element('p',value,'detail-prose'));
     };
@@ -1580,7 +1600,7 @@ function renderDetail(card) {
     } else if (choices[0]) {
         openingArea.append(element('h3','故事从这里开始'),element('strong',choices[0].label),element('p',choices[0].preview,'detail-prose'));
     }
-    openingArea.append(controls);
+    if (recent) openingArea.append(start);
     if(card.guide?.excerpt && card.guide.excerpt.trim()!==choices[0]?.preview) section('剧情试读',card.guide.excerpt);
     // Give the detail its own opaque scroll surface, independent of the long book list.
     let edge;
@@ -1644,11 +1664,22 @@ function removeButton(kind,id,label,oldTitle) {
     return trigger;
 }
 
-function renderHistory(menu) {
+// 把搜索、展开项及滚动位置保存在该条浏览器历史中，刷新阅读页后返回仍可还原。
+function rememberHistoryView() {
+    if (document.body.dataset.view!=='history' || history.state?.page!=='history') return;
+    const search=$('shelf-content').querySelector('.book-search');
+    if (!search) return;
+    const expanded=Array.from($('shelf-content').querySelectorAll('.story-history[open]'),el=>el.dataset.card);
+    history.replaceState({...history.state,historyView:{query:search.value,expanded,top:$('shelf').scrollTop}},'');
+}
+window.addEventListener('pagehide',rememberHistoryView);
+
+function renderHistory(menu,savedView) {
     const list = element('section');
     const search = element('input','','book-search');
     search.type = 'search';
     search.placeholder = '搜索剧本、角色或故事线';
+    search.value=savedView?.query || '';
     search.setAttribute('aria-label',search.placeholder);
     const empty = element('p','没有找到相关记录','empty');
     empty.hidden = true;
@@ -1674,7 +1705,8 @@ function renderHistory(menu) {
         const stats=storyStats(story,saves);
         storyBanner(summary,story,story?.title || name,stats.meta,stats.last,'recent-cover');
         group.append(summary);
-        group.open = branch?.card === id;
+        group.dataset.card=id;
+        group.open = savedView ? savedView.expanded.includes(id) : branch?.card === id;
         list.append(group);
         const savedIds = new Set(saves.map(row => row.id));
         const children = new Map();
@@ -1706,6 +1738,7 @@ function renderHistory(menu) {
             group.append(line);
         }
     }
+    search.oninput();
 }
 
 function fieldList(value, level = 0, previous) {
@@ -1784,6 +1817,10 @@ function messageActions(message) {
     for(const button of slot.children) {
         button.prepend(icon(names[button.textContent]));
         button.append(icon('next'));
+    }
+    if (message.role==='assistant') {
+        const timing=recentTimings.find(item=>item.branch===branch.id && item.position===message.position);
+        if (timing) slot.append(element('p',timing.label,'meter-note turn-timing'));
     }
     open($('actions'));
 }
@@ -1991,10 +2028,24 @@ async function* turnEvents(turn,payload) {
         delay=Math.min(5000,delay*2);
     }
 }
+// 仅在本标签页保留近期耗时。续接中的请求缺少起点，不当作新发送计时。
+let recentTimings=[];
+try { const previous=JSON.parse(sessionStorage.getItem('nightread:turn-timings')); if(Array.isArray(previous))recentTimings=previous; } catch {}
+function recordTurnTiming(branch,position,start,first,last,timing) {
+    const sec=ms=>(ms/1000).toFixed(1)+' 秒';
+    const parts=['整轮 '+sec(performance.now()-start)];
+    if (first!==null) parts.push('发送到首字 '+sec(first-start),'首字到末次正文更新 '+sec(last-first));
+    if (timing) parts.push('状态补全 '+sec(timing.stateRepairMs),'存档读写 '+sec(timing.storageMs));
+    recentTimings=[{branch,position,label:parts.join(' · ')},...recentTimings.filter(item=>item.branch!==branch || item.position!==position)].slice(0,20);
+    try { sessionStorage.setItem('nightread:turn-timings',JSON.stringify(recentTimings)); } catch {}
+}
+
 async function send(text,resume=null) {
     if (!text.trim() || !branch || currentTurn() || (opening && !resume)) return;
     if (text.length>4000) { sayStatus('草稿超过 4000 字，请分段发送。'); return; }
     const origin=branch;
+    const sendStarted=performance.now();
+    let firstShown=null, lastShown=null;
     const storyCard=selectedCard;
     const owner=origin.id;
     const callAtSend=$('call').open ? callSession : null;
@@ -2037,6 +2088,10 @@ async function send(text,resume=null) {
             if (event.segments?.length || (typeof event.text === 'string' && event.text.length)) {
                 const follow = nearBottom();
                 renderProse(prose,event,storyCard);
+                if (visible() && prose.textContent.trim() && prose.textContent.trim()!=='…') {
+                    lastShown=performance.now();
+                    firstShown??=lastShown;
+                }
                 if (visible() && follow) jump();
             }
             if (event.done) {
@@ -2050,18 +2105,28 @@ async function send(text,resume=null) {
         savedLengths.set(owner,complete.fromPosition===undefined?complete.done.messages.length:complete.fromPosition+complete.done.messages.length);
         if(!visible())return;
         const follow = nearBottom();
+        // 翻译或重写后的定稿有时只随完成帧到达，首字和末次更新以实际呈现的正文为准。
+        const streamedText=prose.textContent;
         if (complete.fromPosition === position && complete.done.messages.length === 2) {
             const [sent, received] = complete.done.messages;
             branch = {...complete.done, messages:branch.messages.slice(0,position).concat(sent, received)};
             user.replaceWith(messageNode(sent));
             reply.replaceWith(messageNode(received));
             renderHeader();
-            if (follow) jump();
+            if (follow) revealLatestProse();
         } else {
             const latest=complete.fromPosition===undefined?complete.done:await request('branch/'+owner);
             if(!visible())return;
             branch=latest;
             renderBranch(follow);
+        }
+        if (!resume) {
+            const finalText=$('messages').lastElementChild?.querySelector('.prose')?.textContent;
+            if (finalText && (firstShown===null || finalText!==streamedText)) {
+                lastShown=performance.now();
+                firstShown??=lastShown;
+            }
+            recordTurnTiming(owner,position+1,sendStarted,firstShown,lastShown,complete.timing);
         }
         inboxTime = 0;
         sayStatus();

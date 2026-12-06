@@ -515,7 +515,7 @@ async function prompt(entry, info, text, config, assets, signal) {
         `上一轮动态状态：${currentState}`,
         Object.keys(assets).length && `媒体键：${Object.keys(assets).join('、').slice(0, 300)}`,
     ].filter(Boolean).join('\n\n');
-    const rules=systemRule + storyStateRule(info) + '先正面回应玩家最后的问题或动作。成年人亲密戏沿用角色自己的语气与本轮亲密程度，按实际人数写清谁发起动作、动作指向谁以及哪些人作出回应，独处时聚焦角色自身的变化；普通交流按当前话题发展。玩家选择其他话题时，让背景线索暂时留在背景里，不用它比喻当前互动。沿用已发生的事实，推进一小步，不复演已结束的场景。'+artRule+'\n'+speakerRule;
+    const rules=systemRule + storyStateRule(info) + '接住玩家这一整轮。玩家明确答应一项安排又另问一件事，角色先用自己的话接住约定，带上原话里的具体时间和行动，再自然回答另一个问题。玩家没答应的事保留给玩家决定。成年人亲密戏沿用角色自己的语气与本轮亲密程度，按实际人数写清谁发起动作、动作指向谁以及哪些人作出回应，独处时聚焦角色自身的变化；普通交流按当前话题发展。玩家选择其他话题时，让背景线索暂时留在背景里，不用它比喻当前互动。沿用已发生的事实，推进一小步，不复演已结束的场景。'+artRule+'\n'+speakerRule;
     return composeDialogue({rules,notes:substitutions(notes,info.name),rows:entry.messages,text,context:config.context,output:config.output});
 }
 
@@ -708,7 +708,7 @@ async function generate(req, res, id, input) {
         if (repeats(responseEntry.text)) {
             event({status:'正在重写与旧对话重复的段落…',text:'…'});
             const retryMessages=[...conversation];
-            retryMessages[0]={...conversation[0],content:conversation[0].content+'上一稿照搬旧回复。重新回应最后一句，换一个具体行动或决定。'};
+            retryMessages[0]={...conversation[0],content:conversation[0].content+'上一稿照搬旧回复。接住本轮完整发言及已明确的决定，换一个具体行动或决定。'};
             const retry=await upstream(config,{model:config.model,messages:retryMessages,stream:false,...options},
                 AbortSignal.any([abort.signal,AbortSignal.timeout(150000)]));
             if(!retry.ok) fail(502,'本轮与旧回复重复，重写失败，请重试。');
@@ -726,7 +726,9 @@ async function generate(req, res, id, input) {
         if (!responseEntry.state && emptyState(raw)) responseEntry.state={};
         const stateProblem=(content,reason)=>reason==='length'?'输出达到长度上限':/[{`]/u.test(content)?'状态块未能解析为有效字段':'模型未返回状态块';
         const stateDiagnostics={};
+        let stateRepairMs=0;
         if (!responseEntry.state) {
+            const repairStarted=Date.now();
             stateDiagnostics.initial=stateProblem(raw,finishReason);
             event({status:'正在补全本轮状态…'});
             try {
@@ -741,6 +743,7 @@ async function generate(req, res, id, input) {
                     if(!responseEntry.state)stateDiagnostics.repair=stateProblem(content,data.choices?.[0]?.finish_reason || data.done_reason);
                 }else stateDiagnostics.repair='服务返回 HTTP '+repair.status;
             } catch(error){if(abort.signal.aborted) throw error;stateDiagnostics.repair=error.name==='TimeoutError'?'请求超时':'补全请求失败';}
+            stateRepairMs=Date.now()-repairStarted;
         }
         if(abort.signal.aborted) throw new Error('Response interrupted');
         const patch=responseEntry.state;
@@ -762,9 +765,11 @@ async function generate(req, res, id, input) {
         });
         const append = input.resultMode === 'append';
         const saved = await branch(id, append ? input.position : undefined);
-        event(append ? { done:saved, fromPosition:input.position } : { done:saved });
-        lastGeneration = { firstToken, speed, stateGenerationMs:stateStarted === null ? null : modelFinished-stateStarted,
-            postprocessMs:saveStarted-modelFinished, storageMs:Date.now()-saveStarted, recorded:Date.now() };
+        const recorded=Date.now();
+        lastGeneration = { firstToken, speed, proseMs:firstToken===null ? null : (stateStarted ?? modelFinished)-started-firstToken,
+            stateGenerationMs:stateStarted === null ? null : modelFinished-stateStarted, stateRepairMs,
+            postprocessMs:saveStarted-modelFinished, storageMs:recorded-saveStarted, totalMs:recorded-started, recorded };
+        event({done:saved, ...(append && {fromPosition:input.position}), timing:lastGeneration});
     } catch (error) {
         const reason=abort.signal.aborted ? '已停止续写。' : error.status ? error.message : '模型输出中断，这轮未写入存档。';
         if (requestId) rememberTurnFailure(receiptKey,reason);
